@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"math/rand"
+	"net/http"
 	"os"
 	"reflect"
 	"strings"
@@ -31,13 +32,16 @@ import (
 	apiextensionsv1 "k8s.io/apiextensions-apiserver/pkg/apis/apiextensions/v1"
 	apiextensionsv1beta1 "k8s.io/apiextensions-apiserver/pkg/apis/apiextensions/v1beta1"
 	apiextensionsfake "k8s.io/apiextensions-apiserver/pkg/client/clientset/clientset/fake"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/apimachinery/pkg/types"
+	"k8s.io/apimachinery/pkg/util/validation/field"
 	utilyaml "k8s.io/apimachinery/pkg/util/yaml"
+	webhookerrors "k8s.io/apiserver/pkg/admission/plugin/webhook/errors"
 	"k8s.io/apiserver/pkg/storage/names"
 	fakedynamic "k8s.io/client-go/dynamic/fake"
 	"k8s.io/client-go/informers"
@@ -146,6 +150,27 @@ func TestCreateInstallPlanHasExpectedClusterServiceVersionNames(t *testing.T) {
 	}
 }
 
+// apiServerValidationError is the error the API server returns when an object fails validation,
+// e.g. a CRD structural schema violation or a failed `x-kubernetes-validations` CEL rule: the
+// field.ErrorList is turned into apierrors.NewInvalid by the generic registry store, i.e. HTTP 422
+// with status reason "Invalid" (kubernetes/kubernetes@master:
+// staging/src/k8s.io/apiserver/pkg/registry/rest/create.go).
+func apiServerValidationError() *apierrors.StatusError {
+	kind := schema.GroupKind{Group: "operators.coreos.com", Kind: "ClusterServiceVersion"}
+	return apierrors.NewInvalid(kind, "csv", field.ErrorList{
+		field.Invalid(field.NewPath("spec", "install", "spec", "deployments").Key("webhook"), "invalid", "failed rule: 'self.spec.replicas > 0'"),
+	})
+}
+
+// validatingWebhookDenial is the error the API server returns when a validating webhook rejects a
+// request: the webhook's own metav1.Status as passed through webhookerrors.ToStatusErr, so a
+// webhook rejecting via apierrors.NewInvalid yields 422 Invalid and a bare admission.Denied yields
+// 400 BadRequest (kubernetes/kubernetes@master:
+// staging/src/k8s.io/apiserver/pkg/admission/plugin/webhook/errors/statuserror.go).
+func validatingWebhookDenial(webhookName string, status *metav1.Status) error {
+	return webhookerrors.ToStatusErr(webhookName, status)
+}
+
 func TestTransitionInstallPlan(t *testing.T) {
 	errMsg := "transition test error"
 	err := errors.New(errMsg)
@@ -162,6 +187,24 @@ func TestTransitionInstallPlan(t *testing.T) {
 		Reason:  v1alpha1.InstallPlanReasonComponentFailed,
 		Message: errMsg,
 	}
+	failedWithMessage := func(message string) *v1alpha1.InstallPlanCondition {
+		return &v1alpha1.InstallPlanCondition{
+			Type:    v1alpha1.InstallPlanInstalled,
+			Status:  corev1.ConditionFalse,
+			Reason:  v1alpha1.InstallPlanReasonComponentFailed,
+			Message: message,
+		}
+	}
+
+	validationErr := apiServerValidationError()
+	wrappedValidationErr := fmt.Errorf("error creating csv csv: %w", apiServerValidationError())
+	webhookValidationErr := validatingWebhookDenial("csv-validator.operators.coreos.com", &metav1.Status{
+		Status:  metav1.StatusFailure,
+		Code:    http.StatusUnprocessableEntity,
+		Reason:  metav1.StatusReasonInvalid,
+		Message: apiServerValidationError().Error(),
+	})
+	webhookDeniedErr := validatingWebhookDenial("csv-validator.operators.coreos.com", nil)
 
 	tests := []struct {
 		initial    v1alpha1.InstallPlanPhase
@@ -178,6 +221,18 @@ func TestTransitionInstallPlan(t *testing.T) {
 		{v1alpha1.InstallPlanPhaseInstalling, err, v1alpha1.ApprovalAutomatic, true, v1alpha1.InstallPlanPhaseFailed, failed, 0},
 		{v1alpha1.InstallPlanPhaseInstalling, err, v1alpha1.ApprovalAutomatic, false, v1alpha1.InstallPlanPhaseInstalling, nil, 1},
 		{v1alpha1.InstallPlanPhaseInstalling, err, v1alpha1.ApprovalAutomatic, true, v1alpha1.InstallPlanPhaseInstalling, nil, 1},
+		// Transient API server 5xx responses must not be terminal, even if the retry timeout has
+		// already elapsed, since they don't indicate a problem with the plan's contents.
+		{v1alpha1.InstallPlanPhaseInstalling, apierrors.NewInternalError(err), v1alpha1.ApprovalAutomatic, false, v1alpha1.InstallPlanPhaseInstalling, nil, 0},
+		{v1alpha1.InstallPlanPhaseInstalling, fmt.Errorf("error creating csv csv: %w", apierrors.NewInternalError(err)), v1alpha1.ApprovalAutomatic, false, v1alpha1.InstallPlanPhaseInstalling, nil, 0},
+		{v1alpha1.InstallPlanPhaseInstalling, apierrors.NewServiceUnavailable(errMsg), v1alpha1.ApprovalAutomatic, false, v1alpha1.InstallPlanPhaseInstalling, nil, 0},
+		// Validation failures (CEL/schema violations and validating webhook rejections) are 4xx
+		// responses, not 5xx, so they say something about the plan's contents: they stay terminal
+		// and must not be retried forever like 500/503 are.
+		{v1alpha1.InstallPlanPhaseInstalling, validationErr, v1alpha1.ApprovalAutomatic, false, v1alpha1.InstallPlanPhaseFailed, failedWithMessage(validationErr.Error()), 0},
+		{v1alpha1.InstallPlanPhaseInstalling, wrappedValidationErr, v1alpha1.ApprovalAutomatic, false, v1alpha1.InstallPlanPhaseFailed, failedWithMessage(wrappedValidationErr.Error()), 0},
+		{v1alpha1.InstallPlanPhaseInstalling, webhookValidationErr, v1alpha1.ApprovalAutomatic, false, v1alpha1.InstallPlanPhaseFailed, failedWithMessage(webhookValidationErr.Error()), 0},
+		{v1alpha1.InstallPlanPhaseInstalling, webhookDeniedErr, v1alpha1.ApprovalAutomatic, false, v1alpha1.InstallPlanPhaseFailed, failedWithMessage(webhookDeniedErr.Error()), 0},
 
 		{v1alpha1.InstallPlanPhaseRequiresApproval, nil, v1alpha1.ApprovalManual, false, v1alpha1.InstallPlanPhaseRequiresApproval, nil, 0},
 		{v1alpha1.InstallPlanPhaseRequiresApproval, nil, v1alpha1.ApprovalManual, true, v1alpha1.InstallPlanPhaseInstalling, nil, 0},
