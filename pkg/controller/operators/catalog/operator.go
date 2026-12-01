@@ -2249,9 +2249,14 @@ func transitionInstallPlanState(log logrus.FieldLogger, transitioner installPlan
 		}
 		log.Debug("attempting to install")
 		if err := transitioner.ExecutePlan(out); err != nil {
-			if apierrors.IsForbidden(err) || now.Sub(out.Status.StartTime.Time) < timeout {
-				// forbidden problems are never terminal since we don't know when a user might provide
-				// the service account they specified with more permissions
+			// forbidden problems are never terminal since we don't know when a user might provide
+			// the service account they specified with more permissions. 5xx responses from the
+			// API server (500/503, e.g. a webhook backend that is not available yet) are
+			// likewise transient server-side conditions and say nothing about the plan's
+			// contents, so they are retried for as long as they persist rather than failing the
+			// installation permanently once the retry window has elapsed.
+			retryable := apierrors.IsForbidden(err) || apierrors.IsInternalError(err) || apierrors.IsServiceUnavailable(err)
+			if retryable || now.Sub(out.Status.StartTime.Time) < timeout {
 				out.Status.Message = fmt.Sprintf("retrying execution due to error: %s", err.Error())
 			} else {
 				out.Status.SetCondition(v1alpha1.ConditionFailed(v1alpha1.InstallPlanInstalled,
