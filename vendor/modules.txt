@@ -286,10 +286,10 @@ github.com/containerd/errdefs
 github.com/containerd/errdefs/pkg/errgrpc
 github.com/containerd/errdefs/pkg/internal/cause
 github.com/containerd/errdefs/pkg/internal/types
-# github.com/containerd/log v0.1.0
-## explicit; go 1.20
+# github.com/containerd/log v0.2.0
+## explicit; go 1.23
 github.com/containerd/log
-# github.com/containerd/platforms v1.0.0-rc.4
+# github.com/containerd/platforms v1.0.0-rc.5
 ## explicit; go 1.24
 github.com/containerd/platforms
 # github.com/containerd/ttrpc v1.2.7
@@ -345,7 +345,7 @@ github.com/dimchansky/utfbom
 # github.com/distribution/reference v0.6.0
 ## explicit; go 1.20
 github.com/distribution/reference
-# github.com/docker/cli v29.9.0+incompatible
+# github.com/docker/cli v29.9.1+incompatible
 ## explicit
 github.com/docker/cli/cli/config
 github.com/docker/cli/cli/config/configfile
@@ -583,11 +583,6 @@ github.com/gofrs/flock
 # github.com/gogo/protobuf v1.3.2
 ## explicit; go 1.15
 github.com/gogo/protobuf/proto
-# github.com/golang-migrate/migrate/v4 v4.19.1
-## explicit; go 1.24.0
-github.com/golang-migrate/migrate/v4/source
-github.com/golang-migrate/migrate/v4/source/file
-github.com/golang-migrate/migrate/v4/source/iofs
 # github.com/golang/groupcache v0.0.0-20241129210726-2c02b8208cf8
 ## explicit; go 1.20
 github.com/golang/groupcache/lru
@@ -848,8 +843,8 @@ github.com/gosuri/uitable/util/wordwrap
 # github.com/grpc-ecosystem/go-grpc-middleware/providers/prometheus v1.1.0
 ## explicit; go 1.21
 github.com/grpc-ecosystem/go-grpc-middleware/providers/prometheus
-# github.com/grpc-ecosystem/go-grpc-middleware/v2 v2.3.3
-## explicit; go 1.23.0
+# github.com/grpc-ecosystem/go-grpc-middleware/v2 v2.3.4
+## explicit; go 1.24.0
 github.com/grpc-ecosystem/go-grpc-middleware/v2/interceptors
 # github.com/grpc-ecosystem/grpc-gateway/v2 v2.29.0
 ## explicit; go 1.25.0
@@ -1033,9 +1028,6 @@ github.com/mattn/go-isatty
 # github.com/mattn/go-runewidth v0.0.31
 ## explicit; go 1.23
 github.com/mattn/go-runewidth
-# github.com/mattn/go-sqlite3 v1.14.52
-## explicit; go 1.21
-github.com/mattn/go-sqlite3
 # github.com/maxbrunsfeld/counterfeiter/v6 v6.14.0
 ## explicit; go 1.26.0
 github.com/maxbrunsfeld/counterfeiter/v6
@@ -1092,7 +1084,7 @@ github.com/moby/sys/sequential
 # github.com/moby/sys/user v0.4.1
 ## explicit; go 1.18
 github.com/moby/sys/user
-# github.com/moby/sys/userns v0.1.0
+# github.com/moby/sys/userns v0.2.1
 ## explicit; go 1.21
 github.com/moby/sys/userns
 # github.com/moby/term v0.5.2
@@ -1249,29 +1241,27 @@ github.com/operator-framework/api/pkg/validation
 github.com/operator-framework/api/pkg/validation/errors
 github.com/operator-framework/api/pkg/validation/interfaces
 github.com/operator-framework/api/pkg/validation/internal
-# github.com/operator-framework/operator-registry v1.74.0
-## explicit; go 1.26.3
-github.com/operator-framework/operator-registry/alpha/declcfg
-github.com/operator-framework/operator-registry/alpha/model
-github.com/operator-framework/operator-registry/alpha/property
-github.com/operator-framework/operator-registry/pkg/api
-github.com/operator-framework/operator-registry/pkg/cache
-github.com/operator-framework/operator-registry/pkg/client
-github.com/operator-framework/operator-registry/pkg/configmap
-github.com/operator-framework/operator-registry/pkg/containertools
-github.com/operator-framework/operator-registry/pkg/image
-github.com/operator-framework/operator-registry/pkg/image/containerdregistry
-github.com/operator-framework/operator-registry/pkg/image/execregistry
-github.com/operator-framework/operator-registry/pkg/lib/bundle
-github.com/operator-framework/operator-registry/pkg/lib/encoding
-github.com/operator-framework/operator-registry/pkg/lib/log
-github.com/operator-framework/operator-registry/pkg/lib/semver
-github.com/operator-framework/operator-registry/pkg/lib/validation
-github.com/operator-framework/operator-registry/pkg/prettyunmarshaler
-github.com/operator-framework/operator-registry/pkg/registry
-github.com/operator-framework/operator-registry/pkg/server
-github.com/operator-framework/operator-registry/pkg/sqlite
-github.com/operator-framework/operator-registry/pkg/sqlite/migrations
+# github.com/operator-framework/operator-registry/v2 v2.0.0-alpha-3
+## explicit; go 1.26.5
+github.com/operator-framework/operator-registry/v2/alpha/declcfg
+github.com/operator-framework/operator-registry/v2/alpha/model
+github.com/operator-framework/operator-registry/v2/alpha/property
+github.com/operator-framework/operator-registry/v2/pkg/api
+github.com/operator-framework/operator-registry/v2/pkg/cache
+github.com/operator-framework/operator-registry/v2/pkg/client
+github.com/operator-framework/operator-registry/v2/pkg/configmap
+github.com/operator-framework/operator-registry/v2/pkg/containertools
+github.com/operator-framework/operator-registry/v2/pkg/image
+github.com/operator-framework/operator-registry/v2/pkg/image/containerdregistry
+github.com/operator-framework/operator-registry/v2/pkg/image/execregistry
+github.com/operator-framework/operator-registry/v2/pkg/lib/bundle
+github.com/operator-framework/operator-registry/v2/pkg/lib/encoding
+github.com/operator-framework/operator-registry/v2/pkg/lib/log
+github.com/operator-framework/operator-registry/v2/pkg/lib/semver
+github.com/operator-framework/operator-registry/v2/pkg/lib/validation
+github.com/operator-framework/operator-registry/v2/pkg/prettyunmarshaler
+github.com/operator-framework/operator-registry/v2/pkg/registry
+github.com/operator-framework/operator-registry/v2/pkg/server
 # github.com/otiai10/copy v1.14.1
 ## explicit; go 1.18
 github.com/otiai10/copy
@@ -1410,6 +1400,7 @@ github.com/shopspring/decimal
 # github.com/sirupsen/logrus v1.10.2
 ## explicit; go 1.23
 github.com/sirupsen/logrus
+github.com/sirupsen/logrus/hooks/slog
 github.com/sirupsen/logrus/hooks/test
 # github.com/sivchari/containedctx v1.0.3
 ## explicit; go 1.17
@@ -1480,7 +1471,7 @@ github.com/tdakkota/asciicheck
 # github.com/tetafro/godot v1.5.0
 ## explicit; go 1.20
 github.com/tetafro/godot
-# github.com/tidwall/btree v1.8.1
+# github.com/tidwall/btree v1.8.2
 ## explicit; go 1.20
 github.com/tidwall/btree
 # github.com/timakin/bodyclose v0.0.0-20241017074812-ed6a65f985e3
@@ -1671,8 +1662,8 @@ go.opentelemetry.io/proto/otlp/collector/trace/v1
 go.opentelemetry.io/proto/otlp/common/v1
 go.opentelemetry.io/proto/otlp/resource/v1
 go.opentelemetry.io/proto/otlp/trace/v1
-# go.podman.io/common v0.69.0
-## explicit; go 1.25.7
+# go.podman.io/common v0.70.0
+## explicit; go 1.26.0
 go.podman.io/common/pkg/auth
 go.podman.io/common/pkg/capabilities
 go.podman.io/common/pkg/completion
@@ -1964,7 +1955,7 @@ golang.org/x/tools/refactor/satisfy
 # gomodules.xyz/jsonpatch/v2 v2.5.0
 ## explicit; go 1.20
 gomodules.xyz/jsonpatch/v2
-# google.golang.org/genproto v0.0.0-20260319201613-d00831a3d3e7
+# google.golang.org/genproto v0.0.0-20260406210006-6f92a3bedf2d
 ## explicit; go 1.25.0
 google.golang.org/genproto/protobuf/field_mask
 # google.golang.org/genproto/googleapis/api v0.0.0-20260825221802-da73d73af1c5
@@ -3251,8 +3242,8 @@ mvdan.cc/gofumpt/internal/version
 # mvdan.cc/unparam v0.0.0-20240528143540-8a5130ca722f
 ## explicit; go 1.21
 mvdan.cc/unparam/check
-# oras.land/oras-go/v2 v2.6.2
-## explicit; go 1.25.0
+# oras.land/oras-go/v2 v2.6.4
+## explicit; go 1.26.0
 oras.land/oras-go/v2
 oras.land/oras-go/v2/content
 oras.land/oras-go/v2/content/memory
