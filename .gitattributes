@@ -1,0 +1,3 @@
+# This will cause github to collapse files located in all vendor directories
+# rather than reporting "Some generated files are not rendered by default."
+**/vendor/** linguist-generated=true
