@@ -337,6 +337,88 @@ func (i *StrategyDeploymentInstaller) ShouldRotateCerts(s Strategy) (bool, error
 	return false, nil
 }
 
+// FinalizeCATransition completes an in-flight CA trust transition once every
+// deployment has rolled out onto the current CA: the CABundles of the
+// generated cert resources (webhook configurations, CRD conversions and
+// APIServices) are rewritten with only the current CA and the transition
+// state (the olmPreviousCAKey entry) is cleared from the cert Secrets.
+//
+// It returns true when a transition was in flight and has been finalized. The
+// previous CA is only dropped once each deployment that owns cert resources
+// is up-to-date and available and carries an olmcahash annotation matching
+// the current CA of its cert Secret, so that no pod still serves a
+// certificate trusted only via the previous CA. Removing the previous CA does
+// not change the olmcahash (which hashes the current CA only) and therefore
+// does not trigger an additional rollout.
+func (i *StrategyDeploymentInstaller) FinalizeCATransition(s Strategy) (bool, error) {
+	strategy, ok := s.(*v1alpha1.StrategyDetailsDeployment)
+	if !ok {
+		return false, fmt.Errorf("failed to finalize CA transition with deployment installer: unsupported deployment install strategy: %s", s.GetStrategyName())
+	}
+
+	// Collect the cert Secrets with an in-flight transition and point every
+	// cert resource at the current CA of its deployment's Secret, so that the
+	// CABundles are rewritten without the previous CA.
+	inFlight := map[string]*corev1.Secret{}
+	for _, sddSpec := range strategy.DeploymentSpecs {
+		if len(i.certResourcesForDeployment(sddSpec.Name)) == 0 {
+			continue
+		}
+		secret, err := i.strategyClient.GetOpLister().CoreV1().SecretLister().Secrets(i.owner.GetNamespace()).Get(SecretName(ServiceName(sddSpec.Name)))
+		if err != nil {
+			if apierrors.IsNotFound(err) {
+				// The cert Secret is managed by the install path. If it is
+				// missing, the CSV is reinstalled and the transition restarts.
+				return false, nil
+			}
+			return false, err
+		}
+		if len(secret.Data[OLMPreviousCAPEMKey]) > 0 {
+			inFlight[sddSpec.Name] = secret
+		}
+		i.updateCertResourcesForDeployment(sddSpec.Name, secret.Data[OLMCAPEMKey])
+	}
+	if len(inFlight) == 0 {
+		return false, nil
+	}
+
+	// Wait for the rollout onto the current CA to complete before dropping
+	// trust in the previous CA.
+	for deploymentName, secret := range inFlight {
+		deployment, err := i.strategyClient.GetOpLister().AppsV1().DeploymentLister().Deployments(i.owner.GetNamespace()).Get(deploymentName)
+		if err != nil {
+			return false, err
+		}
+		reason, ready, err := DeploymentStatus(deployment)
+		if err != nil {
+			return false, err
+		}
+		if !ready {
+			log.Infof("waiting for deployment %s to roll out onto the current CA before finalizing the CA transition: %s", deploymentName, reason)
+			return false, nil
+		}
+		if hash, ok := deployment.Spec.Template.GetAnnotations()[OLMCAHashAnnotationKey]; !ok || hash != secret.GetAnnotations()[OLMCAHashAnnotationKey] {
+			log.Infof("waiting for deployment %s to pick up the current CA hash before finalizing the CA transition", deploymentName)
+			return false, nil
+		}
+	}
+
+	// Rewrite the CABundles with only the current CA, then clear the
+	// transition state. Neither step changes the olmcahash, so no additional
+	// rollout is triggered.
+	if err := i.createOrUpdateCertResourcesForDeployment(); err != nil {
+		return false, err
+	}
+	for _, secret := range inFlight {
+		updated := secret.DeepCopy()
+		delete(updated.Data, OLMPreviousCAPEMKey)
+		if _, err := i.strategyClient.GetOpClient().UpdateSecret(updated); err != nil {
+			return false, err
+		}
+	}
+	return true, nil
+}
+
 func CalculateCertExpiration(startingFrom time.Time) time.Time {
 	return startingFrom.Add(DefaultCertValidFor)
 }

@@ -26,6 +26,7 @@ import (
 	"k8s.io/apimachinery/pkg/runtime/schema"
 	corev1ac "k8s.io/client-go/applyconfigurations/core/v1"
 	rbacv1ac "k8s.io/client-go/applyconfigurations/rbac/v1"
+	appslisters "k8s.io/client-go/listers/apps/v1"
 	apiregistrationv1 "k8s.io/kube-aggregator/pkg/apis/apiregistration/v1"
 
 	"github.com/operator-framework/api/pkg/operators/v1alpha1"
@@ -1581,5 +1582,268 @@ func TestInstallDeploymentsCATransitionOrdering(t *testing.T) {
 
 		i := newInstaller(t, mockOpClient, false)
 		require.NoError(t, i.installDeployments([]v1alpha1.StrategyDeploymentSpec{{Name: "test", Spec: depSpec}}))
+	})
+}
+
+// stubDeploymentNamespaceLister implements the client-go apps/v1
+// DeploymentNamespaceLister interface for a fixed set of deployments.
+type stubDeploymentNamespaceLister struct {
+	deployments map[string]*appsv1.Deployment
+}
+
+func (s stubDeploymentNamespaceLister) List(labels.Selector) ([]*appsv1.Deployment, error) {
+	return nil, nil
+}
+
+func (s stubDeploymentNamespaceLister) Get(name string) (*appsv1.Deployment, error) {
+	deployment, ok := s.deployments[name]
+	if !ok {
+		return nil, errors.NewNotFound(schema.GroupResource{Group: "apps", Resource: "deployments"}, name)
+	}
+	return deployment, nil
+}
+
+// stubDeploymentLister implements the client-go apps/v1 DeploymentLister
+// interface for a fixed set of deployments.
+type stubDeploymentLister struct {
+	stubDeploymentNamespaceLister
+}
+
+func (s stubDeploymentLister) Deployments(string) appslisters.DeploymentNamespaceLister {
+	return s.stubDeploymentNamespaceLister
+}
+
+func TestFinalizeCATransition(t *testing.T) {
+	namespace := "test-namespace"
+	owner := ownerutil.Owner(&v1alpha1.ClusterServiceVersion{
+		TypeMeta: metav1.TypeMeta{
+			Kind:       v1alpha1.ClusterServiceVersionKind,
+			APIVersion: v1alpha1.ClusterServiceVersionAPIVersion,
+		},
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      "owner",
+			Namespace: namespace,
+			UID:       "123-uid",
+		},
+	})
+
+	notAfter := time.Now().Add(730 * 24 * time.Hour)
+	currentCA := keyPair(t, notAfter)
+	currentCAPEM, _, err := currentCA.ToPEM()
+	require.NoError(t, err)
+	currentCAHash := certs.PEMSHA256(currentCAPEM)
+
+	previousCA := keyPairWithCurve(t, elliptic.P256(), notAfter)
+	previousCAPEM, _, err := previousCA.ToPEM()
+	require.NoError(t, err)
+
+	currentPair, err := certs.CreateSignedServingPair(notAfter, Organization, currentCA, HostnamesForService(ServiceName("test"), namespace))
+	require.NoError(t, err)
+	currentCertPEM, currentPrivPEM, err := currentPair.ToPEM()
+	require.NoError(t, err)
+
+	existingAPIService := &apiregistrationv1.APIService{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      "v1.g1",
+			Namespace: namespace,
+			Labels: map[string]string{
+				ownerutil.OwnerKind:         v1alpha1.ClusterServiceVersionKind,
+				ownerutil.OwnerKey:          owner.GetName(),
+				ownerutil.OwnerNamespaceKey: namespace,
+			},
+		},
+	}
+
+	deploymentAnnotations := func(caHash string) map[string]string {
+		return map[string]string{OLMCAHashAnnotationKey: caHash}
+	}
+
+	readyDeployment := func(caHash string) *appsv1.Deployment {
+		replicas := int32(1)
+		deployment := &appsv1.Deployment{
+			ObjectMeta: metav1.ObjectMeta{
+				Name:      "test",
+				Namespace: namespace,
+			},
+			Spec: appsv1.DeploymentSpec{
+				Replicas: &replicas,
+			},
+			Status: appsv1.DeploymentStatus{
+				ObservedGeneration: 1,
+				Replicas:           1,
+				UpdatedReplicas:    1,
+				AvailableReplicas:  1,
+				Conditions: []appsv1.DeploymentCondition{{
+					Type:   appsv1.DeploymentAvailable,
+					Status: corev1.ConditionTrue,
+				}},
+			},
+		}
+		deployment.Spec.Template.SetAnnotations(deploymentAnnotations(caHash))
+		return deployment
+	}
+
+	newFakeListerForFinalize := func(t *testing.T, secret *corev1.Secret, deployments map[string]*appsv1.Deployment) *operatorlisterfakes.FakeOperatorLister {
+		t.Helper()
+
+		fakeLister := &operatorlisterfakes.FakeOperatorLister{}
+
+		fakeSecretLister := &listerfakes.FakeSecretLister{}
+		fakeCoreV1Lister := &operatorlisterfakes.FakeCoreV1Lister{}
+		fakeCoreV1Lister.SecretListerReturns(fakeSecretLister)
+		fakeSecretNamespacedLister := &listerfakes.FakeSecretNamespaceLister{}
+		fakeSecretLister.SecretsReturns(fakeSecretNamespacedLister)
+		fakeSecretNamespacedLister.GetReturns(secret, nil)
+		fakeLister.CoreV1Returns(fakeCoreV1Lister)
+
+		fakeAppsV1Lister := &operatorlisterfakes.FakeAppsV1Lister{}
+		fakeAppsV1Lister.DeploymentListerReturns(stubDeploymentLister{stubDeploymentNamespaceLister{deployments: deployments}})
+		fakeLister.AppsV1Returns(fakeAppsV1Lister)
+
+		fakeAPIRegistrationV1Lister := &operatorlisterfakes.FakeAPIRegistrationV1Lister{}
+		fakeAPIRegistrationV1Lister.APIServiceListerReturns(stubAPIServiceLister{apiService: existingAPIService})
+		fakeLister.APIRegistrationV1Returns(fakeAPIRegistrationV1Lister)
+
+		csvNotFound := errors.NewNotFound(schema.GroupResource{Group: "operators.coreos.com", Resource: "clusterserviceversions"}, "owner")
+		fakeCSVLister := &operatorlisterfakes.FakeClusterServiceVersionLister{}
+		fakeCSVNamespaceLister := &operatorlisterfakes.FakeClusterServiceVersionNamespaceLister{}
+		fakeCSVNamespaceLister.GetReturns(nil, csvNotFound)
+		fakeCSVLister.ClusterServiceVersionsReturns(fakeCSVNamespaceLister)
+		fakeOperatorsV1alpha1Lister := &operatorlisterfakes.FakeOperatorsV1alpha1Lister{}
+		fakeOperatorsV1alpha1Lister.ClusterServiceVersionListerReturns(fakeCSVLister)
+		fakeLister.OperatorsV1alpha1Returns(fakeOperatorsV1alpha1Lister)
+
+		return fakeLister
+	}
+
+	newFinalizerInstaller := func(mockOpClient *operatorclientmocks.MockClientInterface, fakeLister *operatorlisterfakes.FakeOperatorLister) *StrategyDeploymentInstaller {
+		client := wrappers.NewInstallStrategyDeploymentClient(mockOpClient, fakeLister, namespace)
+		return &StrategyDeploymentInstaller{
+			strategyClient: client,
+			owner:          owner,
+			apiServiceDescriptions: []certResource{
+				&apiServiceDescriptionsWithCAPEM{
+					apiServiceDescription: v1alpha1.APIServiceDescription{
+						Name:           "v1.g1",
+						Group:          "g1",
+						Version:        "v1",
+						DeploymentName: "test",
+						ContainerPort:  443,
+					},
+				},
+			},
+			webhookDescriptions: []certResource{},
+		}
+	}
+
+	strategy := &v1alpha1.StrategyDetailsDeployment{
+		DeploymentSpecs: []v1alpha1.StrategyDeploymentSpec{
+			{
+				Name: "test",
+				Spec: appsv1.DeploymentSpec{
+					Selector: selector(t, "test=label"),
+					Template: corev1.PodTemplateSpec{
+						ObjectMeta: metav1.ObjectMeta{
+							Labels: map[string]string{"app": "test"},
+						},
+						Spec: corev1.PodSpec{
+							ServiceAccountName: "test-sa",
+							Containers: []corev1.Container{
+								{Name: "test-c1", Image: "docker.io/nginx:1.7.9"},
+							},
+						},
+					},
+				},
+			},
+		},
+	}
+
+	transitionSecret := func() *corev1.Secret {
+		return &corev1.Secret{
+			ObjectMeta: metav1.ObjectMeta{
+				Name:        "test-service-cert",
+				Namespace:   namespace,
+				Annotations: map[string]string{OLMCAHashAnnotationKey: currentCAHash},
+			},
+			Data: map[string][]byte{
+				OLMCAPEMKey:         currentCAPEM,
+				OLMPreviousCAPEMKey: previousCAPEM,
+				"tls.crt":           currentCertPEM,
+				"tls.key":           currentPrivPEM,
+			},
+		}
+	}
+
+	t.Run("NoTransitionInFlight", func(t *testing.T) {
+		ctrl := gomock.NewController(t)
+		defer ctrl.Finish()
+
+		secret := transitionSecret()
+		delete(secret.Data, OLMPreviousCAPEMKey)
+		fakeLister := newFakeListerForFinalize(t, secret, map[string]*appsv1.Deployment{})
+
+		finalized, err := newFinalizerInstaller(operatorclientmocks.NewMockClientInterface(ctrl), fakeLister).FinalizeCATransition(strategy)
+		require.NoError(t, err)
+		require.False(t, finalized)
+	})
+
+	t.Run("WaitsForDeploymentRollout", func(t *testing.T) {
+		ctrl := gomock.NewController(t)
+		defer ctrl.Finish()
+
+		deployment := readyDeployment(currentCAHash)
+		deployment.Status.UpdatedReplicas = 0
+		fakeLister := newFakeListerForFinalize(t, transitionSecret(), map[string]*appsv1.Deployment{"test": deployment})
+
+		finalized, err := newFinalizerInstaller(operatorclientmocks.NewMockClientInterface(ctrl), fakeLister).FinalizeCATransition(strategy)
+		require.NoError(t, err)
+		require.False(t, finalized)
+	})
+
+	t.Run("WaitsForDeploymentCAHash", func(t *testing.T) {
+		ctrl := gomock.NewController(t)
+		defer ctrl.Finish()
+
+		deployment := readyDeployment(certs.PEMSHA256(previousCAPEM))
+		fakeLister := newFakeListerForFinalize(t, transitionSecret(), map[string]*appsv1.Deployment{"test": deployment})
+
+		finalized, err := newFinalizerInstaller(operatorclientmocks.NewMockClientInterface(ctrl), fakeLister).FinalizeCATransition(strategy)
+		require.NoError(t, err)
+		require.False(t, finalized)
+	})
+
+	t.Run("FinalizesTransition", func(t *testing.T) {
+		ctrl := gomock.NewController(t)
+		defer ctrl.Finish()
+
+		mockOpClient := operatorclientmocks.NewMockClientInterface(ctrl)
+
+		notFound := func(resource, name string) error {
+			return errors.NewNotFound(schema.GroupResource{Group: "", Resource: resource}, name)
+		}
+		// Lookups for resources created by older OLM versions; none exist.
+		mockOpClient.EXPECT().GetService(namespace, "v1-g1").Return(nil, notFound("services", "v1-g1"))
+		mockOpClient.EXPECT().GetSecret(namespace, "v1.g1-cert").Return(nil, notFound("secrets", "v1.g1-cert"))
+		mockOpClient.EXPECT().GetRole(namespace, "v1.g1-cert").Return(nil, notFound("roles", "v1.g1-cert"))
+		mockOpClient.EXPECT().GetRoleBinding(namespace, "v1.g1-cert").Return(nil, notFound("rolebindings", "v1.g1-cert"))
+		mockOpClient.EXPECT().GetClusterRoleBinding("v1.g1-system:auth-delegator").Return(nil, notFound("clusterrolebindings", "v1.g1-system:auth-delegator"))
+		mockOpClient.EXPECT().GetRoleBinding(KubeSystem, "v1.g1-auth-reader").Return(nil, notFound("rolebindings", "v1.g1-auth-reader"))
+
+		// The APIService CABundle is rewritten with only the current CA.
+		mockOpClient.EXPECT().UpdateAPIService(gomock.Any()).DoAndReturn(func(apiService *apiregistrationv1.APIService) (*apiregistrationv1.APIService, error) {
+			require.Equal(t, currentCAPEM, apiService.Spec.CABundle)
+			return apiService, nil
+		})
+
+		// The transition state is cleared from the secret.
+		expectedSecret := transitionSecret()
+		delete(expectedSecret.Data, OLMPreviousCAPEMKey)
+		mockOpClient.EXPECT().UpdateSecret(expectedSecret).Return(expectedSecret, nil)
+
+		fakeLister := newFakeListerForFinalize(t, transitionSecret(), map[string]*appsv1.Deployment{"test": readyDeployment(currentCAHash)})
+
+		finalized, err := newFinalizerInstaller(mockOpClient, fakeLister).FinalizeCATransition(strategy)
+		require.NoError(t, err)
+		require.True(t, finalized)
 	})
 }

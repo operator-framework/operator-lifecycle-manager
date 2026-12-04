@@ -26,6 +26,15 @@ type StrategyInstaller interface {
 	CertsRotated() bool
 }
 
+// CATransitionFinalizer is implemented by StrategyInstallers that can finalize
+// an in-flight CA trust transition: removing the previous CA from the
+// CABundles of the generated cert resources once the rollout onto the current
+// CA has completed. It is an optional capability, checked for with a type
+// assertion, so that alternative installers are not required to implement it.
+type CATransitionFinalizer interface {
+	FinalizeCATransition(strategy Strategy) (bool, error)
+}
+
 type StrategyResolverInterface interface {
 	UnmarshalStrategy(s v1alpha1.NamedInstallStrategy) (strategy Strategy, err error)
 	InstallerForStrategy(strategyName string, opClient operatorclient.ClientInterface, opLister operatorlister.OperatorLister, owner ownerutil.Owner, annotations map[string]string, apiServiceDescriptions []v1alpha1.APIServiceDescription, webhookDescriptions []v1alpha1.WebhookDescription, previousStrategy Strategy) StrategyInstaller

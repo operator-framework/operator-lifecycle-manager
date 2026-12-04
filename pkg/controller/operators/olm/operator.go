@@ -2462,6 +2462,25 @@ func (a *Operator) transitionCSVState(in v1alpha1.ClusterServiceVersion) (out *v
 			return
 		}
 
+		// Finalize an in-flight CA trust transition (e.g. from P-256 to P-384
+		// key material) now that every deployment has rolled out onto the
+		// current CA: drop the previous CA from the CABundles of the generated
+		// cert resources and clear the transition state. This does not change
+		// the CA hash, so no additional rollout is triggered.
+		if finalizer, ok := installer.(install.CATransitionFinalizer); ok {
+			finalized, err := finalizer.FinalizeCATransition(strategy)
+			if err != nil {
+				logger.WithError(err).Info("CA transition finalization")
+				syncError = err
+				return
+			}
+			if finalized {
+				if err := a.csvQueueSet.Requeue(out.GetNamespace(), out.GetName()); err != nil {
+					a.logger.Warn(err.Error())
+				}
+			}
+		}
+
 		// Ensure cluster roles exist for using provided apis
 		if err := a.ensureClusterRolesForCSV(out); err != nil {
 			logger.WithError(err).Info("couldn't ensure clusterroles for provided api types")
