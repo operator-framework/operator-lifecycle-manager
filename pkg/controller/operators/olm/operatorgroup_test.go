@@ -13,9 +13,11 @@ import (
 	"k8s.io/apimachinery/pkg/labels"
 	ktesting "k8s.io/client-go/testing"
 
+	operatorsv1 "github.com/operator-framework/api/pkg/operators/v1"
 	"github.com/operator-framework/api/pkg/operators/v1alpha1"
 	"github.com/operator-framework/operator-lifecycle-manager/pkg/api/client/clientset/versioned/fake"
 	listersv1alpha1 "github.com/operator-framework/operator-lifecycle-manager/pkg/api/client/listers/operators/v1alpha1"
+	"github.com/operator-framework/operator-lifecycle-manager/pkg/controller/install"
 	"github.com/operator-framework/operator-lifecycle-manager/pkg/controller/registry/resolver/cache"
 	"github.com/operator-framework/operator-lifecycle-manager/pkg/lib/operatorlister/operatorlisterfakes"
 	"github.com/operator-framework/operator-registry/pkg/registry"
@@ -407,6 +409,44 @@ func TestCSVCopyPrototype(t *testing.T) {
 			Reason:  v1alpha1.CSVReasonCopied,
 		},
 	}, dst)
+}
+
+func TestCopyableCSVHashIgnoresUnmanagedMetadata(t *testing.T) {
+	base := &v1alpha1.ClusterServiceVersion{
+		ObjectMeta: metav1.ObjectMeta{
+			Name: "name",
+			Labels: map[string]string{
+				v1alpha1.CopiedLabelKey:    "operator-namespace",
+				install.OLMManagedLabelKey: install.OLMManagedLabelValue,
+			},
+			Annotations: map[string]string{
+				operatorsv1.OperatorGroupAnnotationKey:          "operator-group",
+				operatorsv1.OperatorGroupNamespaceAnnotationKey: "operator-namespace",
+			},
+		},
+		Spec: v1alpha1.ClusterServiceVersionSpec{
+			Replaces: "replacee",
+		},
+		Status: v1alpha1.ClusterServiceVersionStatus{
+			Phase: "succeeded",
+		},
+	}
+	baseHash, baseStatusHash, err := copyableCSVHash(base)
+	require.NoError(t, err)
+
+	withInjectedMetadata := base.DeepCopy()
+	withInjectedMetadata.Labels["example.com/injected"] = "label"
+	withInjectedMetadata.Annotations["example.com/injected"] = "annotation"
+	injectedHash, injectedStatusHash, err := copyableCSVHash(withInjectedMetadata)
+	require.NoError(t, err)
+	assert.Equal(t, baseHash, injectedHash)
+	assert.Equal(t, baseStatusHash, injectedStatusHash)
+
+	withManagedMetadataChange := base.DeepCopy()
+	withManagedMetadataChange.Annotations[operatorsv1.OperatorGroupAnnotationKey] = "other-operator-group"
+	changedHash, _, err := copyableCSVHash(withManagedMetadataChange)
+	require.NoError(t, err)
+	assert.NotEqual(t, baseHash, changedHash)
 }
 
 func TestOperator_getClusterRoleAggregationRule(t *testing.T) {
