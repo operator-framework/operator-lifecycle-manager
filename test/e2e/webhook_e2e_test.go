@@ -1,6 +1,7 @@
 package e2e
 
 import (
+	"bytes"
 	"context"
 	"crypto/ecdsa"
 	"crypto/elliptic"
@@ -519,6 +520,129 @@ var _ = Describe("CSVs with a Webhook", Label("Webhooks"), func() {
 
 			newWebhookCABundle := actualWebhook.Webhooks[0].ClientConfig.CABundle
 			Expect(newWebhookCABundle).ShouldNot(Equal(oldWebhookCABundle))
+		})
+
+		It("Rotates P-256 key material to P-384 with a zero-downtime trust transition", func() {
+			sideEffect := admissionregistrationv1.SideEffectClassNone
+			webhook := operatorsv1alpha1.WebhookDescription{
+				GenerateName:            webhookName,
+				Type:                    operatorsv1alpha1.ValidatingAdmissionWebhook,
+				DeploymentName:          genName("webhook-dep-"),
+				ContainerPort:           443,
+				AdmissionReviewVersions: []string{"v1beta1", "v1"},
+				SideEffects:             &sideEffect,
+			}
+
+			csv := createCSVWithWebhook(generatedNamespace.GetName(), webhook)
+
+			var err error
+			cleanupCSV, err = createCSV(c, crc, csv, generatedNamespace.GetName(), false, false)
+			Expect(err).Should(BeNil())
+
+			_, err = fetchCSV(crc, generatedNamespace.GetName(), csv.Name, csvSucceededChecker)
+			Expect(err).Should(BeNil())
+
+			By(`Get the deployment`)
+			dep, err := c.KubernetesInterface().AppsV1().Deployments(generatedNamespace.GetName()).Get(context.TODO(), csv.Spec.WebhookDefinitions[0].DeploymentName, metav1.GetOptions{})
+			Expect(err).Should(BeNil())
+
+			// Store the ca hash annotation
+			oldCAAnnotation, ok := dep.Spec.Template.GetAnnotations()[install.OLMCAHashAnnotationKey]
+			Expect(ok).Should(BeTrue())
+
+			caSecret, err := c.KubernetesInterface().CoreV1().Secrets(generatedNamespace.GetName()).Get(context.TODO(), install.SecretName(install.ServiceName(dep.Name)), metav1.GetOptions{})
+			Expect(err).Should(BeNil())
+
+			By(`Patch the Secret with valid P-256 key material, as an older version of OLM would have generated`)
+			p256CAPEM, p256CertPEM, p256PrivPEM := generateCertsOnCurve(elliptic.P256(), install.HostnamesForService(install.ServiceName(dep.Name), generatedNamespace.GetName()), time.Now().Add(-time.Hour), time.Now().Add(10*365*24*time.Hour))
+			Eventually(Apply(caSecret, func(caSecret *corev1.Secret) error {
+				caSecret.Data[install.OLMCAPEMKey] = p256CAPEM
+				caSecret.Data["tls.crt"] = p256CertPEM
+				caSecret.Data["tls.key"] = p256PrivPEM
+				return nil
+			})).Should(Succeed())
+
+			By(`Wait for OLM to rotate onto fresh P-384 key material while the previous CA remains trusted`)
+			var currentCAPEM []byte
+			var newCAAnnotation string
+			Eventually(func() error {
+				By(`Should remember the previous CA in the Secret`)
+				secret, err := c.KubernetesInterface().CoreV1().Secrets(generatedNamespace.GetName()).Get(context.TODO(), caSecret.GetName(), metav1.GetOptions{})
+				if err != nil {
+					return err
+				}
+				previousCAPEM, ok := secret.Data[install.OLMPreviousCAPEMKey]
+				if !ok {
+					return fmt.Errorf("previous CA not yet stored in Secret %s", secret.GetName())
+				}
+				if !bytes.Equal(previousCAPEM, p256CAPEM) {
+					return fmt.Errorf("unexpected previous CA stored in Secret %s", secret.GetName())
+				}
+				currentCAPEM = secret.Data[install.OLMCAPEMKey]
+
+				By(`Should serve a dual-CA CABundle in the webhook configuration while the transition is in flight`)
+				actualWebhook, err := getWebhookWithGenerateName(c, webhook.GenerateName)
+				if err != nil {
+					return err
+				}
+				if bundle := actualWebhook.Webhooks[0].ClientConfig.CABundle; !bytes.Equal(bundle, append(append([]byte{}, currentCAPEM...), p256CAPEM...)) {
+					return fmt.Errorf("webhook CABundle is not the expected dual-CA bundle")
+				}
+
+				By(`Should roll the deployment onto the new CA, hashed without the previous CA`)
+				rolledDep, err := c.KubernetesInterface().AppsV1().Deployments(generatedNamespace.GetName()).Get(context.TODO(), dep.GetName(), metav1.GetOptions{})
+				if err != nil {
+					return err
+				}
+				newCAAnnotation, ok = rolledDep.Spec.Template.GetAnnotations()[install.OLMCAHashAnnotationKey]
+				if !ok {
+					return fmt.Errorf("deployment %s has no CA hash annotation", rolledDep.GetName())
+				}
+				if newCAAnnotation == oldCAAnnotation {
+					return fmt.Errorf("deployment %s not yet rolled onto the new CA", rolledDep.GetName())
+				}
+				if newCAAnnotation != certs.PEMSHA256(currentCAPEM) {
+					return fmt.Errorf("deployment %s CA hash annotation does not hash the current CA only", rolledDep.GetName())
+				}
+				return nil
+			}).Should(Succeed())
+
+			By(`Wait for the transition to be finalized once the rollout has completed`)
+			Eventually(func() error {
+				By(`Should drop the previous CA from the Secret`)
+				secret, err := c.KubernetesInterface().CoreV1().Secrets(generatedNamespace.GetName()).Get(context.TODO(), caSecret.GetName(), metav1.GetOptions{})
+				if err != nil {
+					return err
+				}
+				if _, ok := secret.Data[install.OLMPreviousCAPEMKey]; ok {
+					return fmt.Errorf("previous CA still stored in Secret %s", secret.GetName())
+				}
+				if caPEM := secret.Data[install.OLMCAPEMKey]; !bytes.Equal(caPEM, currentCAPEM) {
+					return fmt.Errorf("current CA changed in Secret %s", secret.GetName())
+				}
+				if secret.GetAnnotations()[install.OLMCAHashAnnotationKey] != certs.PEMSHA256(currentCAPEM) {
+					return fmt.Errorf("Secret %s CA hash annotation changed", secret.GetName())
+				}
+
+				By(`Should drop the previous CA from the webhook CABundle`)
+				actualWebhook, err := getWebhookWithGenerateName(c, webhook.GenerateName)
+				if err != nil {
+					return err
+				}
+				if bundle := actualWebhook.Webhooks[0].ClientConfig.CABundle; !bytes.Equal(bundle, currentCAPEM) {
+					return fmt.Errorf("webhook CABundle still contains the previous CA")
+				}
+				return nil
+			}).Should(Succeed())
+
+			By(`Should not roll the deployment again to drop the previous CA`)
+			rolledDep, err := c.KubernetesInterface().AppsV1().Deployments(generatedNamespace.GetName()).Get(context.TODO(), dep.GetName(), metav1.GetOptions{})
+			Expect(err).Should(BeNil())
+			Expect(rolledDep.Spec.Template.GetAnnotations()[install.OLMCAHashAnnotationKey]).Should(Equal(newCAAnnotation))
+
+			By(`Should leave the CSV succeeded`)
+			_, err = fetchCSV(crc, generatedNamespace.GetName(), csv.Name, csvSucceededChecker)
+			Expect(err).Should(BeNil())
 		})
 	})
 	When("Installed in a Global OperatorGroup", func() {
@@ -1259,6 +1383,13 @@ func newV1CRD(plural string) apiextensionsv1.CustomResourceDefinition {
 }
 
 func generateExpiredCerts(hosts []string) ([]byte, []byte, []byte) {
+	return generateCertsOnCurve(elliptic.P256(), hosts, time.Now().Add(-5*time.Minute), time.Now().Add(-5*time.Minute))
+}
+
+// generateCertsOnCurve generates a CA and a serving pair signed by it on the
+// given curve, for mimicking the key material generated by older versions of
+// OLM (which used P-256).
+func generateCertsOnCurve(curve elliptic.Curve, hosts []string, notBefore, notAfter time.Time) ([]byte, []byte, []byte) {
 	caSerial, err := rand.Int(rand.Reader, new(big.Int).SetInt64(math.MaxInt64))
 	Expect(err).Should(BeNil())
 
@@ -1268,14 +1399,14 @@ func generateExpiredCerts(hosts []string) ([]byte, []byte, []byte) {
 			CommonName:   fmt.Sprintf("olm-selfsigned-%x", caSerial),
 			Organization: []string{install.Organization},
 		},
-		NotBefore:             time.Now().Add(-5 * time.Minute),
-		NotAfter:              time.Now().Add(-5 * time.Minute),
+		NotBefore:             notBefore,
+		NotAfter:              notAfter,
 		IsCA:                  true,
 		KeyUsage:              x509.KeyUsageCertSign,
 		BasicConstraintsValid: true,
 	}
 
-	caKey, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	caKey, err := ecdsa.GenerateKey(curve, rand.Reader)
 	Expect(err).Should(BeNil())
 
 	caRaw, err := x509.CreateCertificate(rand.Reader, caDetails, caDetails, &caKey.PublicKey, caKey)
@@ -1299,14 +1430,14 @@ func generateExpiredCerts(hosts []string) ([]byte, []byte, []byte) {
 			CommonName:   hosts[0],
 			Organization: []string{install.Organization},
 		},
-		NotBefore:             time.Now(),
-		NotAfter:              time.Now(),
+		NotBefore:             notBefore,
+		NotAfter:              notAfter,
 		ExtKeyUsage:           []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth},
 		BasicConstraintsValid: true,
 		DNSNames:              hosts,
 	}
 
-	privateKey, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	privateKey, err := ecdsa.GenerateKey(curve, rand.Reader)
 	Expect(err).Should(BeNil())
 
 	publicKey := &privateKey.PublicKey
