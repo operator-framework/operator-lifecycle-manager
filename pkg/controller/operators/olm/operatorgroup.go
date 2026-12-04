@@ -783,14 +783,31 @@ func (a *Operator) ensureCSVsInNamespaces(csv *v1alpha1.ClusterServiceVersion, o
 	return nil
 }
 
-// copyableCSVHash returns a hash of the parts of the given CSV that
-// are relevant to copied CSV projection.
+// copyableCSVHash returns hashes of the parts of a CSV that OLM manages in
+// copied CSV projections. Unmanaged metadata is excluded because admission
+// may inject or normalize it without changing the projected CSV.
 func copyableCSVHash(original *v1alpha1.ClusterServiceVersion) (string, string, error) {
+	labels := make(map[string]string, 2)
+	if value, ok := original.Labels[v1alpha1.CopiedLabelKey]; ok {
+		labels[v1alpha1.CopiedLabelKey] = value
+	}
+	if value, ok := original.Labels[install.OLMManagedLabelKey]; ok {
+		labels[install.OLMManagedLabelKey] = value
+	}
+
+	annotations := make(map[string]string, 2)
+	if value, ok := original.Annotations[operatorsv1.OperatorGroupAnnotationKey]; ok {
+		annotations[operatorsv1.OperatorGroupAnnotationKey] = value
+	}
+	if value, ok := original.Annotations[operatorsv1.OperatorGroupNamespaceAnnotationKey]; ok {
+		annotations[operatorsv1.OperatorGroupNamespaceAnnotationKey] = value
+	}
+
 	shallow := v1alpha1.ClusterServiceVersion{
 		ObjectMeta: metav1.ObjectMeta{
 			Name:        original.Name,
-			Labels:      original.Labels,
-			Annotations: original.Annotations,
+			Labels:      labels,
+			Annotations: annotations,
 		},
 		Spec: original.Spec,
 	}
