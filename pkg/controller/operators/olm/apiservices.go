@@ -122,8 +122,10 @@ func (a *Operator) checkAPIServiceResources(csv *v1alpha1.ClusterServiceVersion,
 			continue
 		}
 
-		// Check if CA hash matches expected
-		caHash := hashFunc(caBundle)
+		// Check if CA hash matches expected. The bundle may contain a previous
+		// CA while a trust transition is in flight; only the current CA (always
+		// written first) is hashed.
+		caHash := hashFunc(certs.CurrentCAPEM(caBundle))
 		if hash, ok := secret.GetAnnotations()[install.OLMCAHashAnnotationKey]; !ok || hash != caHash {
 			logger.WithField("secret", secretName).Warnf("secret CA cert hash does not match expected")
 			errs = append(errs, fmt.Errorf("secret %s CA cert hash does not match expected", secretName))
@@ -456,7 +458,9 @@ func (a *Operator) updateDeploymentSpecsWithAPIServiceData(csv *v1alpha1.Cluster
 		if err != nil {
 			return nil, fmt.Errorf("could not retrieve caBundle for owned APIServices %s: %v", fmt.Sprintf("%s.%s", desc.Version, desc.Group), err)
 		}
-		caHash := certs.PEMSHA256(caBundle)
+		// The bundle may contain a previous CA while a trust transition is in
+		// flight; only the current CA (always written first) is hashed.
+		caHash := certs.PEMSHA256(certs.CurrentCAPEM(caBundle))
 
 		depSpec, ok := depSpecs[desc.DeploymentName]
 		if !ok {
@@ -483,7 +487,9 @@ func (a *Operator) updateDeploymentSpecsWithAPIServiceData(csv *v1alpha1.Cluster
 		if err != nil {
 			return nil, fmt.Errorf("could not retrieve caBundle for WebhookDescription %s: %v", desc.GenerateName, err)
 		}
-		caHash := certs.PEMSHA256(caBundle)
+		// The bundle may contain a previous CA while a trust transition is in
+		// flight; only the current CA (always written first) is hashed.
+		caHash := certs.PEMSHA256(certs.CurrentCAPEM(caBundle))
 
 		depSpec, ok := depSpecs[desc.DeploymentName]
 		if !ok {

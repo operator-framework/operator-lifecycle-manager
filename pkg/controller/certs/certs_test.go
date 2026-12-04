@@ -224,6 +224,27 @@ func TestPEMToCert(t *testing.T) {
 	}
 }
 
+func TestCurrentCAPEM(t *testing.T) {
+	currentCA := mustGenerateCA(t)
+	previousCA := mustGenerateCA(t)
+	currentCAPEM, _, err := currentCA.ToPEM()
+	require.NoError(t, err)
+	previousCAPEM, _, err := previousCA.ToPEM()
+	require.NoError(t, err)
+
+	// A single-cert bundle round-trips to the exact same bytes, so hashing the
+	// result is stable whether or not a transition is in flight.
+	require.Equal(t, currentCAPEM, CurrentCAPEM(currentCAPEM))
+
+	// In a multi-CA bundle the current CA is always first.
+	bundle := append(append([]byte{}, currentCAPEM...), previousCAPEM...)
+	require.Equal(t, currentCAPEM, CurrentCAPEM(bundle))
+	require.NotEqual(t, previousCAPEM, CurrentCAPEM(bundle))
+
+	require.Nil(t, CurrentCAPEM(nil))
+	require.Nil(t, CurrentCAPEM([]byte("not pem")))
+}
+
 func TestPEMSHA256(t *testing.T) {
 	// Well-known SHA-256 digest of the string "hello".
 	require.Equal(t, "2cf24dba5fb0a30e26e83b2ac5b9e29e1b161e5c1fa7425e73043362938b9824", PEMSHA256([]byte("hello")))

@@ -30,6 +30,13 @@ type StrategyDeploymentInstaller struct {
 	webhookDescriptions       []certResource
 	certificateExpirationTime time.Time
 	certificatesRotated       bool
+	// caTransition tracks whether a CA trust transition is in flight for any
+	// of the cert Secrets managed by this installer, either started or
+	// observed during this install. While set, cert resources (webhook
+	// configurations, CRD conversions and APIServices) are updated before the
+	// deployments, so that the dual-CA bundles are trusted by the API server
+	// before pods roll onto certs signed by the current CA.
+	caTransition bool
 }
 
 var _ Strategy = &v1alpha1.StrategyDetailsDeployment{}
@@ -97,12 +104,24 @@ func (i *StrategyDeploymentInstaller) installDeployments(deps []v1alpha1.Strateg
 			return err
 		}
 
-		if _, err := i.strategyClient.CreateOrUpdateDeployment(deployment); err != nil {
-			return err
-		}
-
-		if err := i.createOrUpdateCertResourcesForDeployment(); err != nil {
-			return err
+		if i.caTransition {
+			// A CA trust transition is in flight: the dual-CA CABundles must
+			// be written to the webhook configurations, CRD conversions and
+			// APIServices before the deployment update rolls pods onto certs
+			// signed by the current CA.
+			if err := i.createOrUpdateCertResourcesForDeployment(); err != nil {
+				return err
+			}
+			if _, err := i.strategyClient.CreateOrUpdateDeployment(deployment); err != nil {
+				return err
+			}
+		} else {
+			if _, err := i.strategyClient.CreateOrUpdateDeployment(deployment); err != nil {
+				return err
+			}
+			if err := i.createOrUpdateCertResourcesForDeployment(); err != nil {
+				return err
+			}
 		}
 	}
 	return nil

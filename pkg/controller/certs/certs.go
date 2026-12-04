@@ -176,6 +176,19 @@ func IsP384(cert *x509.Certificate) bool {
 	return publicKey.Curve == elliptic.P384()
 }
 
+// CurrentCAPEM returns the PEM encoding of the first certificate in the given
+// PEM bundle. OLM always writes the current CA first in any multi-CA bundle it
+// produces (for example, while trust is transitioned from a previous CA to the
+// current one), so the first certificate of a bundle is the current CA. It
+// returns nil if the bundle does not contain a PEM block.
+func CurrentCAPEM(bundle []byte) []byte {
+	block, _ := pem.Decode(bundle)
+	if block == nil {
+		return nil
+	}
+	return pem.EncodeToMemory(block)
+}
+
 // PEMToCert converts the PEM block of the given byte array to an x509 certificate
 func PEMToCert(certPEM []byte) (*x509.Certificate, error) {
 	block, _ := pem.Decode(certPEM)
