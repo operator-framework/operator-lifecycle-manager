@@ -1063,18 +1063,28 @@ func TestShouldRotateCertsKeyAlgorithm(t *testing.T) {
 	notAfter := time.Now().Add(730 * 24 * time.Hour)
 
 	p384CA := keyPair(t, notAfter)
-	p384Pair, err := certs.CreateSignedServingPair(notAfter, Organization, p384CA, hosts)
-	require.NoError(t, err)
 	p384CAPEM, _, err := p384CA.ToPEM()
+	require.NoError(t, err)
+
+	p256CA := keyPairWithCurve(t, elliptic.P256(), notAfter)
+	p256CAPEM, _, err := p256CA.ToPEM()
+	require.NoError(t, err)
+
+	// Each fixture below is a valid, fresh chain for every host so that it
+	// isolates a single curve check: a P-384 serving pair signed by a P-256 CA
+	// fails only the CA check, and a P-256 serving pair signed by a P-384 CA
+	// fails only the serving cert check.
+	p384Pair, err := certs.CreateSignedServingPair(notAfter, Organization, p384CA, hosts)
 	require.NoError(t, err)
 	p384ServingCertPEM, _, err := p384Pair.ToPEM()
 	require.NoError(t, err)
 
-	p256CA := keyPairWithCurve(t, elliptic.P256(), notAfter)
-	p256Pair := signedPairWithCurve(t, elliptic.P256(), p256CA, notAfter, hosts)
-	p256CAPEM, _, err := p256CA.ToPEM()
+	p384LeafFromP256CA := signedPairWithCurve(t, elliptic.P384(), p256CA, notAfter, hosts)
+	p384LeafFromP256CAPEM, _, err := p384LeafFromP256CA.ToPEM()
 	require.NoError(t, err)
-	p256ServingCertPEM, _, err := p256Pair.ToPEM()
+
+	p256LeafFromP384CA := signedPairWithCurve(t, elliptic.P256(), p384CA, notAfter, hosts)
+	p256LeafFromP384CAPEM, _, err := p256LeafFromP384CA.ToPEM()
 	require.NoError(t, err)
 
 	certSecret := func(caPEM, certPEM []byte) *corev1.Secret {
@@ -1098,12 +1108,12 @@ func TestShouldRotateCertsKeyAlgorithm(t *testing.T) {
 		},
 		{
 			name:     "P-256 CA is rotated",
-			secret:   certSecret(p256CAPEM, p256ServingCertPEM),
+			secret:   certSecret(p256CAPEM, p384LeafFromP256CAPEM),
 			rotation: true,
 		},
 		{
 			name:     "P-256 serving cert is rotated",
-			secret:   certSecret(p384CAPEM, p256ServingCertPEM),
+			secret:   certSecret(p384CAPEM, p256LeafFromP384CAPEM),
 			rotation: true,
 		},
 	}
