@@ -2,6 +2,9 @@ package certs
 
 import (
 	"crypto/ecdsa"
+	"crypto/elliptic"
+	"crypto/rand"
+	"crypto/rsa"
 	"crypto/x509"
 	"encoding/pem"
 	"errors"
@@ -40,7 +43,9 @@ func TestGenerateCA(t *testing.T) {
 	require.Equal(t, []string{testOrganization}, ca.Cert.Subject.Organization)
 	require.Contains(t, ca.Cert.Subject.CommonName, "olm-selfsigned-")
 	require.True(t, ca.Cert.NotAfter.Equal(notAfter), "notAfter should be the requested value")
-	require.Equal(t, "P-256", ca.Priv.Curve.Params().Name)
+	require.Equal(t, "P-384", ca.Priv.Curve.Params().Name)
+	require.True(t, IsP384(ca.Cert), "generated CA should use P-384")
+	require.Equal(t, x509.ECDSAWithSHA384, ca.Cert.SignatureAlgorithm)
 	require.True(t, Active(ca.Cert), "freshly generated CA should be active")
 
 	// The CA is self-signed: it should verify against a pool containing itself
@@ -70,7 +75,9 @@ func TestCreateSignedServingPair(t *testing.T) {
 	require.Equal(t, []string{testOrganization}, pair.Cert.Subject.Organization)
 	require.Equal(t, []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth}, pair.Cert.ExtKeyUsage)
 	require.True(t, pair.Cert.NotAfter.Equal(notAfter), "notAfter should be the requested value")
-	require.Equal(t, "P-256", pair.Priv.Curve.Params().Name)
+	require.Equal(t, "P-384", pair.Priv.Curve.Params().Name)
+	require.True(t, IsP384(pair.Cert), "generated serving cert should use P-384")
+	require.Equal(t, x509.ECDSAWithSHA384, pair.Cert.SignatureAlgorithm)
 	require.True(t, Active(pair.Cert))
 
 	// The serving cert chains to the given CA and is valid for every requested host.
@@ -86,6 +93,32 @@ func TestCreateSignedServingPair(t *testing.T) {
 		_, err = CreateSignedServingPair(notAfter, testOrganization, ca, emptyHosts)
 		require.ErrorContains(t, err, "at least one host must be specified", "hosts: %v", emptyHosts)
 	}
+}
+
+func TestIsP384(t *testing.T) {
+	p384CA := mustGenerateCA(t)
+	require.True(t, IsP384(p384CA.Cert))
+
+	p256Key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	require.NoError(t, err)
+	p256Cert := &x509.Certificate{
+		PublicKeyAlgorithm: x509.ECDSA,
+		PublicKey:          &p256Key.PublicKey,
+	}
+	require.False(t, IsP384(p256Cert), "P-256 certificates should not be reported as P-384")
+
+	rsaKey, err := rsa.GenerateKey(rand.Reader, 2048)
+	require.NoError(t, err)
+	rsaCert := &x509.Certificate{
+		PublicKeyAlgorithm: x509.RSA,
+		PublicKey:          &rsaKey.PublicKey,
+	}
+	require.False(t, IsP384(rsaCert), "RSA certificates should not be reported as P-384")
+
+	require.False(t, IsP384(nil), "nil certificates should not be reported as P-384")
+
+	ecdsaCertWithMissingKey := &x509.Certificate{PublicKeyAlgorithm: x509.ECDSA}
+	require.False(t, IsP384(ecdsaCertWithMissingKey))
 }
 
 func TestVerifyCert(t *testing.T) {
@@ -189,6 +222,27 @@ func TestPEMToCert(t *testing.T) {
 			require.NotNil(t, cert)
 		})
 	}
+}
+
+func TestCurrentCAPEM(t *testing.T) {
+	currentCA := mustGenerateCA(t)
+	previousCA := mustGenerateCA(t)
+	currentCAPEM, _, err := currentCA.ToPEM()
+	require.NoError(t, err)
+	previousCAPEM, _, err := previousCA.ToPEM()
+	require.NoError(t, err)
+
+	// A single-cert bundle round-trips to the exact same bytes, so hashing the
+	// result is stable whether or not a transition is in flight.
+	require.Equal(t, currentCAPEM, CurrentCAPEM(currentCAPEM))
+
+	// In a multi-CA bundle the current CA is always first.
+	bundle := append(append([]byte{}, currentCAPEM...), previousCAPEM...)
+	require.Equal(t, currentCAPEM, CurrentCAPEM(bundle))
+	require.NotEqual(t, previousCAPEM, CurrentCAPEM(bundle))
+
+	require.Nil(t, CurrentCAPEM(nil))
+	require.Nil(t, CurrentCAPEM([]byte("not pem")))
 }
 
 func TestPEMSHA256(t *testing.T) {
