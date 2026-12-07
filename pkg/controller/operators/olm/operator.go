@@ -2431,6 +2431,15 @@ func (a *Operator) transitionCSVState(in v1alpha1.ClusterServiceVersion) (out *v
 			return
 		}
 
+		// Complete any in-flight phased CA rotation: once the deployment
+		// serving the rotated CA has finished rolling out, drop the
+		// previously trusted CAs from the CABundle.
+		if err := a.finalizeCABundles(out); err != nil {
+			logger.WithError(err).Info("could not finalize CA bundle")
+			syncError = err
+			return
+		}
+
 		// Ensure requirements are still present
 		met, statuses, err := a.requirementAndPermissionStatus(out)
 		if err != nil {

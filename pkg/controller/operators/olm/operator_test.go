@@ -3643,7 +3643,12 @@ func TestWebhookCABundleRetrieval(t *testing.T) {
 	logrus.SetLevel(logrus.DebugLevel)
 	namespace := "ns"
 	missingCAError := fmt.Errorf("unable to find CA")
-	caBundle := []byte("Foo")
+	// The bundle must be a real PEM certificate: retrieving the CA parses
+	// the bundle to return its current (last) certificate.
+	validCA, err := generateCA(time.Now().Add(10*365*24*time.Hour), install.Organization)
+	require.NoError(t, err)
+	caBundle, _, err := validCA.ToPEM()
+	require.NoError(t, err)
 
 	type initial struct {
 		csvs []*v1alpha1.ClusterServiceVersion
@@ -6625,7 +6630,20 @@ func TestCAP384Rotation(t *testing.T) {
 	rotatedCAHash := certs.PEMSHA256(secret.Data[install.OLMCAPEMKey])
 	require.Equal(t, rotatedCAHash, secret.GetAnnotations()[install.OLMCAHashAnnotationKey])
 
-	// ...the APIService CABundle is the rotated CA alone...
+	// ...the APIService CABundle trusts both the previous (P-256) CA and the
+	// rotated CA while the rollout that serves the rotated key material is
+	// in flight, with the rotated CA as the current (last) CA...
+	apiService = getAPIService()
+	require.True(t, install.HasMultipleCAPEMs(apiService.Spec.CABundle), "APIService CABundle is not a dual-CA bundle")
+	currentCA, err := install.CurrentCAPEM(apiService.Spec.CABundle)
+	require.NoError(t, err)
+	require.Equal(t, secret.Data[install.OLMCAPEMKey], currentCA)
+
+	// ...and once the deployment has finished rolling out, the CABundle is
+	// collapsed back to the rotated CA alone.
+	syncCSVUntil(func(csv *v1alpha1.ClusterServiceVersion) bool {
+		return csv.Status.Phase == v1alpha1.CSVPhaseSucceeded && !install.HasMultipleCAPEMs(getAPIService().Spec.CABundle)
+	})
 	apiService = getAPIService()
 	require.Equal(t, secret.Data[install.OLMCAPEMKey], apiService.Spec.CABundle)
 
