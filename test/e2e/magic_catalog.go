@@ -31,6 +31,10 @@ type MagicCatalog struct {
 	configMapName    string
 	serviceName      string
 	podName          string
+	// priority, when set, is applied to the CatalogSource at creation so
+	// subscribers observe the intended priority immediately, without a
+	// post-create update window at the default priority.
+	priority *int
 }
 
 // NewMagicCatalog creates an object that can deploy an arbitrary file-based catalog given by the FileBasedCatalogProvider
@@ -239,19 +243,27 @@ func (c *MagicCatalog) makeConfigMap() *corev1.ConfigMap {
 	}
 }
 
+func (c *MagicCatalog) SetPriority(priority int) {
+	c.priority = &priority
+}
+
 func (c *MagicCatalog) makeCatalogSource() *operatorsv1alpha1.CatalogSource {
+	spec := operatorsv1alpha1.CatalogSourceSpec{
+		SourceType: operatorsv1alpha1.SourceTypeGrpc,
+		Address:    fmt.Sprintf("%s.%s.svc:50051", c.serviceName, c.namespace),
+		GrpcPodConfig: &operatorsv1alpha1.GrpcPodConfig{
+			SecurityContextConfig: operatorsv1alpha1.Restricted,
+		},
+	}
+	if c.priority != nil {
+		spec.Priority = *c.priority
+	}
 	return &operatorsv1alpha1.CatalogSource{
 		ObjectMeta: metav1.ObjectMeta{
 			Name:      c.name,
 			Namespace: c.namespace,
 		},
-		Spec: operatorsv1alpha1.CatalogSourceSpec{
-			SourceType: operatorsv1alpha1.SourceTypeGrpc,
-			Address:    fmt.Sprintf("%s.%s.svc:50051", c.serviceName, c.namespace),
-			GrpcPodConfig: &operatorsv1alpha1.GrpcPodConfig{
-				SecurityContextConfig: operatorsv1alpha1.Restricted,
-			},
-		},
+		Spec: spec,
 	}
 }
 
@@ -322,7 +334,10 @@ func (c *MagicCatalog) makeCatalogSourcePod() *corev1.Pod {
 							Drop: []corev1.Capability{"ALL"},
 						},
 						RunAsNonRoot: ptr.To(bool(true)),
-						RunAsUser:    ptr.To(int64(1001)),
+						// Leave the UID to admission: the opm image
+						// declares its own non-root user, and a fixed UID
+						// can conflict with UID-assigning SCCs on clusters
+						// like OpenShift.
 					},
 					ImagePullPolicy:          corev1.PullAlways,
 					TerminationMessagePolicy: corev1.TerminationMessageFallbackToLogsOnError,

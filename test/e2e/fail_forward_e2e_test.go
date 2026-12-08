@@ -97,30 +97,18 @@ func deployCatalogSource(namespace, name string, packages ...string) (func(), er
 }
 
 func updateCatalogSource(namespace, name string, packages ...string) (func(), error) {
-	By("removing the existing catalog source")
-	if err := ctx.Ctx().OperatorClient().OperatorsV1alpha1().CatalogSources(namespace).Delete(context.Background(), name, metav1.DeleteOptions{}); err != nil {
-		return nil, err
+	pms, csvs, err := loadData(packages...)
+	if err != nil {
+		return nil, fmt.Errorf("failed to load data: %w", err)
 	}
 
-	By("removing the previous catalog source pod(s)")
-	Eventually(func() (bool, error) {
-		listOpts := metav1.ListOptions{
-			LabelSelector: "olm.catalogSource=" + name,
-			FieldSelector: "status.phase=Running",
-		}
-		fetched, err := ctx.Ctx().KubeClient().KubernetesInterface().CoreV1().Pods(namespace).List(context.Background(), listOpts)
-		if err != nil {
-			return false, err
-		}
-		if len(fetched.Items) == 0 {
-			return true, nil
-		}
-		ctx.Ctx().Logf("waiting for the catalog source %s pod to be deleted...", fetched.Items[0].GetName())
-		return false, nil
-	}).Should(BeTrue())
-
-	By("updating the catalog with a new bundle images")
-	return deployCatalogSource(namespace, name, packages...)
+	By("updating the catalog content")
+	if _, err := updateFBCCatalog(ctx.Ctx().OperatorClient(), name, namespace, pms, []apiextensionsv1.CustomResourceDefinition{}, csvs); err != nil {
+		return nil, err
+	}
+	return func() {
+		cleanupMagicCatalog(namespace, name)
+	}, nil
 }
 
 var _ = Describe("Fail Forward Upgrades", Label("FailForward"), func() {
