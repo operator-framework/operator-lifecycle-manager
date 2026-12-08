@@ -6639,6 +6639,54 @@ func TestCAP384Rotation(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, secret.Data[install.OLMCAPEMKey], currentCA)
 
+	// While the rollout that serves the rotated key material is in flight,
+	// the collapse is deferred: a sync of the Succeeded CSV must leave the
+	// dual-CA CABundle in place as long as the deployment has not reported
+	// the rollout complete. Wait for the lister to serve the Succeeded CSV
+	// first, so that the sync below runs the Succeeded phase reconcile.
+	require.NoError(t, wait.PollUntilContextTimeout(ctx, 10*time.Millisecond, 30*time.Second, true, func(ctx context.Context) (bool, error) {
+		cachedCSV, err := op.lister.OperatorsV1alpha1().ClusterServiceVersionLister().ClusterServiceVersions(namespace).Get("csv1")
+		if err != nil {
+			return false, err
+		}
+		return cachedCSV.Status.Phase == v1alpha1.CSVPhaseSucceeded, nil
+	}))
+
+	dep = getDeployment()
+	dep.Status = appsv1.DeploymentStatus{
+		ObservedGeneration: dep.GetGeneration(),
+		Replicas:           1,
+		UpdatedReplicas:    1,
+		AvailableReplicas:  0,
+		Conditions: []appsv1.DeploymentCondition{{
+			Type:   appsv1.DeploymentAvailable,
+			Status: corev1.ConditionFalse,
+		}},
+	}
+	_, err = op.opClient.KubernetesInterface().AppsV1().Deployments(namespace).UpdateStatus(ctx, dep, metav1.UpdateOptions{})
+	require.NoError(t, err)
+
+	// Wait for the lister cache to show the in-flight rollout before
+	// syncing: collapseCABundle reads the deployment through the lister.
+	require.NoError(t, wait.PollUntilContextTimeout(ctx, 10*time.Millisecond, 30*time.Second, true, func(ctx context.Context) (bool, error) {
+		cachedDep, err := op.lister.AppsV1().DeploymentLister().Deployments(namespace).Get("a1")
+		if err != nil {
+			return false, err
+		}
+		for _, condition := range cachedDep.Status.Conditions {
+			if condition.Type == appsv1.DeploymentAvailable {
+				return condition.Status == corev1.ConditionFalse, nil
+			}
+		}
+		return false, nil
+	}))
+
+	inFlightCSV, err := op.client.OperatorsV1alpha1().ClusterServiceVersions(namespace).Get(ctx, "csv1", metav1.GetOptions{})
+	require.NoError(t, err)
+	require.Equal(t, v1alpha1.CSVPhaseSucceeded, inFlightCSV.Status.Phase)
+	require.NoError(t, op.syncClusterServiceVersion(inFlightCSV))
+	require.True(t, install.HasMultipleCAPEMs(getAPIService().Spec.CABundle), "APIService CABundle collapsed while the rollout serving the rotated CA is in flight")
+
 	// ...and once the deployment has finished rolling out, the CABundle is
 	// collapsed back to the rotated CA alone.
 	syncCSVUntil(func(csv *v1alpha1.ClusterServiceVersion) bool {
