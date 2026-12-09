@@ -12,7 +12,6 @@ import (
 	"time"
 
 	"github.com/blang/semver/v4"
-	"github.com/ghodss/yaml"
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
 	configv1 "github.com/openshift/api/config/v1"
@@ -1479,7 +1478,7 @@ var _ = Describe("Subscription", Label("Subscription"), func() {
 
 			Step(1, "Channel Alpha", func() {
 				Step(2, "Operator ABC (Provides: CRD, CRD 2)", func() {
-					csvABC := newCSV("csv-abc", generatedNamespace.GetName(), "", semver.MustParse("0.1.0"), []apiextensionsv1.CustomResourceDefinition{crd, crd2}, nil, nil)
+					csvABC := newCSV("csv-abc", generatedNamespace.GetName(), "", semver.MustParse("0.1.1"), []apiextensionsv1.CustomResourceDefinition{crd, crd2}, nil, nil)
 					testPackage.
 						Channels = append(testPackage.
 						Channels, registry.PackageChannel{Name: alphaChannel, CurrentCSVName: csvABC.GetName()})
@@ -1504,7 +1503,7 @@ var _ = Describe("Subscription", Label("Subscription"), func() {
 
 			Step(1, "Channel Alpha", func() {
 				Step(2, "Operator D (Provides: CRD)", func() {
-					csvD := newCSV("csv-d", generatedNamespace.GetName(), "", semver.MustParse("0.1.0"), []apiextensionsv1.CustomResourceDefinition{crd}, nil, nil)
+					csvD := newCSV("csv-d", generatedNamespace.GetName(), "", semver.MustParse("0.1.1"), []apiextensionsv1.CustomResourceDefinition{crd}, nil, nil)
 					anotherPackage.Channels = append(anotherPackage.Channels, registry.PackageChannel{Name: alphaChannel, CurrentCSVName: csvD.GetName()})
 					csvs1 = append(csvs1, csvD)
 				})
@@ -1526,10 +1525,10 @@ var _ = Describe("Subscription", Label("Subscription"), func() {
 			})
 		})
 
-		packageC := registry.PackageManifest{PackageName: "PackageC"}
+		packageC := registry.PackageManifest{PackageName: "packagec"}
 		By("Package C", func() {
 			Step(1, "Default Channel: Stable", func() {
-				packageC.DefaultChannelName = stableChannel
+				packageC.DefaultChannelName = stable
 			})
 
 			Step(1, "Channel Stable", func() {
@@ -1612,7 +1611,7 @@ var _ = Describe("Subscription", Label("Subscription"), func() {
 			crClient = ctx.Ctx().OperatorClient()
 			crd = newCRD(genName("ins"))
 
-			packageMain = registry.PackageManifest{PackageName: genName("PkgMain-")}
+			packageMain = registry.PackageManifest{PackageName: genName("pkgmain-")}
 			csv := newCSV(mainCSVName, generatedNamespace.GetName(), "", semver.MustParse("0.1.0"), nil,
 				[]apiextensionsv1.CustomResourceDefinition{crd}, nil)
 			packageMain.DefaultChannelName = stableChannel
@@ -1627,7 +1626,7 @@ var _ = Describe("Subscription", Label("Subscription"), func() {
 			var catsrcCleanup1, catsrcCleanup2, catsrcCleanup3 cleanupFunc
 
 			BeforeEach(func() {
-				packageDepRight = registry.PackageManifest{PackageName: "PackageDependent"}
+				packageDepRight = registry.PackageManifest{PackageName: "packagedependent"}
 				csv := newCSV(rightCSVName, generatedNamespace.GetName(), "", semver.MustParse("0.1.0"),
 					[]apiextensionsv1.CustomResourceDefinition{crd}, nil, nil)
 				packageDepRight.DefaultChannelName = alphaChannel
@@ -1720,7 +1719,7 @@ var _ = Describe("Subscription", Label("Subscription"), func() {
 
 			BeforeEach(func() {
 
-				packageDepRight = registry.PackageManifest{PackageName: "PackageDependent"}
+				packageDepRight = registry.PackageManifest{PackageName: "packagedependent"}
 				csv := newCSV(rightCSVName, generatedNamespace.GetName(), "", semver.MustParse("0.1.0"),
 					[]apiextensionsv1.CustomResourceDefinition{crd}, nil, nil)
 				packageDepRight.DefaultChannelName = alphaChannel
@@ -1807,7 +1806,7 @@ var _ = Describe("Subscription", Label("Subscription"), func() {
 			var catsrcCleanup1, catsrcCleanup2, catsrcCleanup3 cleanupFunc
 
 			BeforeEach(func() {
-				packageDepRight = registry.PackageManifest{PackageName: "PackageDependent"}
+				packageDepRight = registry.PackageManifest{PackageName: "packagedependent"}
 				csv := newCSV(rightCSVName, generatedNamespace.GetName(), "", semver.MustParse("0.1.0"),
 					[]apiextensionsv1.CustomResourceDefinition{crd}, nil, nil)
 				packageDepRight.DefaultChannelName = alphaChannel
@@ -1902,7 +1901,7 @@ var _ = Describe("Subscription", Label("Subscription"), func() {
 
 			BeforeEach(func() {
 
-				packageDepRight = registry.PackageManifest{PackageName: "PackageDependent"}
+				packageDepRight = registry.PackageManifest{PackageName: "packagedependent"}
 				csv := newCSV(rightCSVName, generatedNamespace.GetName(), "", semver.MustParse("0.1.0"),
 					[]apiextensionsv1.CustomResourceDefinition{crd}, nil, nil)
 				packageDepRight.DefaultChannelName = alphaChannel
@@ -2242,7 +2241,7 @@ var _ = Describe("Subscription", Label("Subscription"), func() {
 			}
 
 			x := newCSV("csv-x", generatedNamespace.GetName(), "", semver.MustParse("1.0.0"), nil, nil, nil)
-			y := newCSV("csv-y", generatedNamespace.GetName(), "", semver.MustParse("1.0.0"), nil, nil, nil)
+			y := newCSV("csv-y", generatedNamespace.GetName(), "", semver.MustParse("1.0.1"), nil, nil, nil)
 
 			_, teardown = createInternalCatalogSource(ctx.Ctx().KubeClient(), ctx.Ctx().OperatorClient(), "test-catalog", generatedNamespace.GetName(), packages, nil, []operatorsv1alpha1.ClusterServiceVersion{x, y})
 
@@ -3006,7 +3005,6 @@ properties:
 
 const (
 	catalogSourceName    = "mock-ocs"
-	catalogConfigMapName = "mock-ocs"
 	testSubscriptionName = "mysubscription"
 	testPackageName      = "myapp"
 
@@ -3195,13 +3193,6 @@ var (
 		},
 	}
 
-	dummyCatalogConfigMap = &corev1.ConfigMap{
-		ObjectMeta: metav1.ObjectMeta{
-			Name: catalogConfigMapName,
-		},
-		Data: map[string]string{},
-	}
-
 	dummyCatalogSource = operatorsv1alpha1.CatalogSource{
 		TypeMeta: metav1.TypeMeta{
 			Kind:       operatorsv1alpha1.CatalogSourceKind,
@@ -3211,8 +3202,7 @@ var (
 			Name: catalogSourceName,
 		},
 		Spec: operatorsv1alpha1.CatalogSourceSpec{
-			SourceType: "internal",
-			ConfigMap:  catalogConfigMapName,
+			SourceType: operatorsv1alpha1.SourceTypeGrpc,
 			GrpcPodConfig: &operatorsv1alpha1.GrpcPodConfig{
 				SecurityContextConfig: operatorsv1alpha1.Restricted,
 			},
@@ -3224,36 +3214,21 @@ func init() {
 	for i := 0; i < len(csvList); i++ {
 		csvList[i].Spec.InstallStrategy.StrategySpec = strategyNew
 	}
-
-	manifestsRaw, err := yaml.Marshal(dummyManifest)
-	if err != nil {
-		panic(err)
-	}
-	dummyCatalogConfigMap.Data[registry.ConfigMapPackageName] = string(manifestsRaw)
-	csvsRaw, err := yaml.Marshal(csvList)
-	if err != nil {
-		panic(err)
-	}
-	dummyCatalogConfigMap.Data[registry.ConfigMapCSVName] = string(csvsRaw)
-	dummyCatalogConfigMap.Data[registry.ConfigMapCRDName] = ""
 }
 
 func initCatalog(t GinkgoTInterface, namespace string, c operatorclient.ClientInterface, crc versioned.Interface) error {
-	dummyCatalogConfigMap.SetNamespace(namespace)
-	if _, err := c.KubernetesInterface().CoreV1().ConfigMaps(namespace).Create(context.Background(), dummyCatalogConfigMap, metav1.CreateOptions{}); err != nil {
-		if apierrors.IsAlreadyExists(err) {
-			return fmt.Errorf("E2E bug detected: %v", err)
-		}
+	dummyCatalogSource.SetNamespace(namespace)
+	if _, err := crc.OperatorsV1alpha1().CatalogSources(namespace).Get(context.Background(), dummyCatalogSource.GetName(), metav1.GetOptions{}); err == nil {
+		return fmt.Errorf("E2E bug detected: catalog source %s/%s already exists", namespace, dummyCatalogSource.GetName())
+	} else if !apierrors.IsNotFound(err) {
 		return err
 	}
-	t.Logf("created configmap %s/%s", dummyCatalogConfigMap.Namespace, dummyCatalogConfigMap.Name)
 
-	dummyCatalogSource.SetNamespace(namespace)
-	if _, err := crc.OperatorsV1alpha1().CatalogSources(namespace).Create(context.Background(), &dummyCatalogSource, metav1.CreateOptions{}); err != nil {
-		if apierrors.IsAlreadyExists(err) {
-			return fmt.Errorf("E2E bug detected: %v", err)
-		}
-		return err
+	// Deploy the catalog as a MagicCatalog serving the FBC content with
+	// the bundle objects inline.
+	mc := NewMagicCatalog(ctx.Ctx().Client(), namespace, dummyCatalogSource.GetName(), buildFBCProvider(dummyManifest, nil, csvList))
+	if err := mc.DeployCatalog(context.Background()); err != nil {
+		return fmt.Errorf("error deploying catalog source %s/%s: %v", namespace, dummyCatalogSource.GetName(), err)
 	}
 	t.Logf("created catalog source %s/%s", dummyCatalogSource.Namespace, dummyCatalogSource.Name)
 
@@ -3695,53 +3670,14 @@ func checkDeploymentWithPodConfiguration(client operatorclient.ClientInterface, 
 func updateInternalCatalog(t GinkgoTInterface, c operatorclient.ClientInterface, crc versioned.Interface, catalogSourceName, namespace string, crds []apiextensionsv1.CustomResourceDefinition, csvs []operatorsv1alpha1.ClusterServiceVersion, packages []registry.PackageManifest) {
 	fetchedInitialCatalog, err := fetchCatalogSourceOnStatus(crc, catalogSourceName, namespace, catalogSourceRegistryPodSynced())
 	require.NoError(t, err)
+	require.NotNil(t, fetchedInitialCatalog)
 
-	// Get initial configmap
-	configMap, err := c.KubernetesInterface().CoreV1().ConfigMaps(namespace).Get(context.Background(), fetchedInitialCatalog.Spec.ConfigMap, metav1.GetOptions{})
-	require.NoError(t, err)
-
-	// Update package to point to new csv
-	manifestsRaw, err := yaml.Marshal(packages)
-	require.NoError(t, err)
-	configMap.Data[registry.ConfigMapPackageName] = string(manifestsRaw)
-
-	// Update raw CRDs
-	var crdsRaw []byte
-	crdStrings := []string{}
-	for _, crd := range crds {
-		crdStrings = append(crdStrings, serializeCRD(crd))
-	}
-	crdsRaw, err = yaml.Marshal(crdStrings)
-	require.NoError(t, err)
-	configMap.Data[registry.ConfigMapCRDName] = strings.Replace(string(crdsRaw), "- |\n  ", "- ", -1)
-
-	// Update raw CSVs
-	csvsRaw, err := yaml.Marshal(csvs)
-	require.NoError(t, err)
-	configMap.Data[registry.ConfigMapCSVName] = string(csvsRaw)
-
-	// Update configmap
-	_, err = c.KubernetesInterface().CoreV1().ConfigMaps(namespace).Update(context.Background(), configMap, metav1.UpdateOptions{})
-	require.NoError(t, err)
-
-	// wait for catalog to update
-	var lastState string
-	lastTime := time.Now()
-	_, err = fetchCatalogSourceOnStatus(crc, catalogSourceName, namespace, func(catalog *operatorsv1alpha1.CatalogSource) bool {
-		before := fetchedInitialCatalog.Status.ConfigMapResource
-		after := catalog.Status.ConfigMapResource
-		if after != nil && after.LastUpdateTime.After(before.LastUpdateTime.Time) && after.ResourceVersion != before.ResourceVersion &&
-			catalog.Status.GRPCConnectionState.LastConnectTime.After(after.LastUpdateTime.Time) && catalog.Status.GRPCConnectionState.LastObservedState == "READY" {
-			fmt.Println("catalog updated")
-			return true
-		}
-		if catalog.Status.GRPCConnectionState.LastObservedState != lastState {
-			fmt.Printf("waited %s for catalog pod %v to be available (after catalog update) - %s\n", time.Since(lastTime), catalog.GetName(), catalog.Status.GRPCConnectionState.LastObservedState)
-			lastState = catalog.Status.GRPCConnectionState.LastObservedState
-			lastTime = time.Now()
-		}
-		return false
-	})
+	// Recycle the MagicCatalog's ConfigMap and opm serve pod with the
+	// updated content. updateFBCCatalog blocks until the connection
+	// reports READY with a timestamp after the pre-update connection, so
+	// the updated catalog is being served when it returns, and the
+	// resolver's cached source is re-invalidated on the return to READY.
+	_, err = updateFBCCatalog(crc, catalogSourceName, namespace, packages, crds, csvs)
 	require.NoError(t, err)
 }
 

@@ -42,11 +42,10 @@ KUBE_MINOR ?= $(shell go list -m k8s.io/client-go | cut -d" " -f2 | sed 's/^v0\.
 # operator registry version to build against
 OPERATOR_REGISTRY_VERSION ?= $(shell go list -m github.com/operator-framework/operator-registry/v2 | cut -d" " -f2 | sed 's/^v//')
 
-# Use the v2 opm image for bundle operations. The configmap server image is
-# still provided by the v1 release series.
+# Use the v2 opm image for bundle operations. ConfigMap catalog sources are
+# no longer supported; only FBC catalogs are served.
 export OPERATOR_REGISTRY_TAG ?= v$(OPERATOR_REGISTRY_VERSION)
 export OPERATOR_REGISTRY_IMAGE ?= quay.io/operator-framework/opm:$(OPERATOR_REGISTRY_TAG)
-export CONFIGMAP_SERVER_IMAGE ?= quay.io/operator-framework/configmap-operator-registry:v1.74.0
 
 # Artifact settings #
 
@@ -239,7 +238,6 @@ deploy: #HELP Deploy OLM to kind cluster $KIND_CLUSTER_NAME (default: kind-olmv0
 		--set olm.image.pullPolicy=IfNotPresent \
 		--set catalog.image.ref=$(OLM_IMAGE) \
 		--set catalog.image.pullPolicy=IfNotPresent \
-		--set catalog.commandArgs=--configmapServerImage=$(CONFIGMAP_SERVER_IMAGE) \
 		--set catalog.opmImageArgs=--opmImage=$(OPERATOR_REGISTRY_IMAGE) \
 		--set package.image.ref=$(OLM_IMAGE) \
 		--set package.image.pullPolicy=IfNotPresent \
@@ -285,7 +283,6 @@ e2e-local-deploy: #HELP Deploy OLM for e2e testing
 		--set olm.image.pullPolicy=IfNotPresent \
 		--set catalog.image.ref=$(OLM_IMAGE) \
 		--set catalog.image.pullPolicy=IfNotPresent \
-		--set catalog.commandArgs=--configmapServerImage=$(CONFIGMAP_SERVER_IMAGE) \
 		--set catalog.opmImageArgs=--opmImage=$(OPERATOR_REGISTRY_IMAGE) \
 		--set package.image.ref=$(OLM_IMAGE) \
 		--set package.image.pullPolicy=IfNotPresent \
