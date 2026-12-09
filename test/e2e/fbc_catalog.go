@@ -160,19 +160,27 @@ func composeFBC(manifests []registry.PackageManifest, crds []apiextensionsv1.Cus
 				seen[cur] = true
 				entry := declcfg.ChannelEntry{Name: cur}
 				var next string
+				found := false
 				for i := range csvs {
 					if csvs[i].GetName() == cur {
+						found = true
 						entry.Replaces = csvs[i].Spec.Replaces
 						next = csvs[i].Spec.Replaces
 						// The legacy loaders derived skips and skipRange
 						// from the CSV spec and annotations; carry them
 						// onto the entry.
-						entry.Skips = csvs[i].Spec.Skips
+						entry.Skips = append([]string(nil), csvs[i].Spec.Skips...)
 						if csvs[i].Annotations != nil {
 							entry.SkipRange = csvs[i].Annotations["olm.skipRange"]
 						}
 						break
 					}
+				}
+				if !found {
+					if cur == channel.CurrentCSVName {
+						ginkgo.Fail(fmt.Sprintf("channel %s declares missing head %s", key, cur))
+					}
+					break
 				}
 				if existing := channelEntries[key][entry.Name]; len(existing) == 0 {
 					channelEntries[key][entry.Name] = []declcfg.ChannelEntry{entry}

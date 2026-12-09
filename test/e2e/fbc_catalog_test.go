@@ -2,6 +2,7 @@ package e2e
 
 import (
 	"bytes"
+	"strings"
 	"testing"
 
 	apiextensionsv1 "k8s.io/apiextensions-apiserver/pkg/apis/apiextensions/v1"
@@ -13,6 +14,95 @@ import (
 	"github.com/operator-framework/operator-lifecycle-manager/pkg/controller/registry"
 	"github.com/operator-framework/operator-registry/v2/alpha/declcfg"
 )
+
+func TestComposeFBCCopiesChannelSkips(t *testing.T) {
+	skips := make([]string, 1, 8)
+	skips[0] = "existing"
+	head := newBoundaryTestCSV("head", "pkg", "")
+	head.Spec.Skips = skips
+	oldA := newBoundaryTestCSV("old-a", "pkg", "")
+	oldB := newBoundaryTestCSV("old-b", "pkg", "")
+	manifests := []registry.PackageManifest{
+		{PackageName: "pkg", DefaultChannelName: "a", Channels: []registry.PackageChannel{{Name: "a", CurrentCSVName: "old-a"}}},
+		{PackageName: "pkg", DefaultChannelName: "a", Channels: []registry.PackageChannel{{Name: "a", CurrentCSVName: "head"}}},
+		{PackageName: "pkg", DefaultChannelName: "a", Channels: []registry.PackageChannel{{Name: "b", CurrentCSVName: "old-b"}}},
+		{PackageName: "pkg", DefaultChannelName: "a", Channels: []registry.PackageChannel{{Name: "b", CurrentCSVName: "head"}}},
+	}
+	cfg, err := declcfg.LoadReader(bytes.NewReader(composeFBC(manifests, nil, []operatorsv1alpha1.ClusterServiceVersion{head, oldA, oldB})))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, ch := range cfg.Channels {
+		for _, entry := range ch.Entries {
+			if entry.Name != "head" {
+				continue
+			}
+			want := "old-" + ch.Name
+			got := strings.Join(entry.Skips, ",")
+			if !strings.Contains(got, want) || strings.Contains(got, map[string]string{"a": "old-b", "b": "old-a"}[ch.Name]) {
+				t.Errorf("channel %s has wrong skips: %v", ch.Name, entry.Skips)
+			}
+		}
+	}
+}
+
+func TestComposeFBCMissingPredecessor(t *testing.T) {
+	head := newBoundaryTestCSV("head", "pkg", "absent")
+	manifest := registry.PackageManifest{PackageName: "pkg", DefaultChannelName: "stable", Channels: []registry.PackageChannel{{Name: "stable", CurrentCSVName: "head"}}}
+	cfg, err := declcfg.LoadReader(bytes.NewReader(composeFBC([]registry.PackageManifest{manifest}, nil, []operatorsv1alpha1.ClusterServiceVersion{head})))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(cfg.Channels) != 1 || len(cfg.Channels[0].Entries) != 1 || cfg.Channels[0].Entries[0].Replaces != "absent" {
+		t.Fatalf("expected only head with its replaces edge, got %+v", cfg.Channels)
+	}
+	t.Run("missing head", func(t *testing.T) {
+		defer func() {
+			if recover() == nil {
+				t.Fatal("expected missing head to fail")
+			}
+		}()
+		composeFBC([]registry.PackageManifest{manifest}, nil, nil)
+	})
+}
+
+func TestFailForwardSkipRangeCatalog(t *testing.T) {
+	manifests, csvs, err := loadData("v0.3.0-skip-range")
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg, err := declcfg.LoadReader(bytes.NewReader(composeFBC(manifests, nil, csvs)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(cfg.Channels) != 1 || len(cfg.Channels[0].Entries) != 1 {
+		t.Fatalf("expected only the new channel head, got %+v", cfg.Channels)
+	}
+	entry := cfg.Channels[0].Entries[0]
+	if entry.SkipRange != ">=0.1.0 <0.3.0" || len(entry.Skips) != 0 || entry.Replaces != "" {
+		t.Fatalf("expected only the skip range as upgrade edge, got %+v", entry)
+	}
+}
+
+func TestObservedCatalogMarker(t *testing.T) {
+	manifests, csvs, err := loadData("v0.1.0", "v0.2.0-invalid-csv", "v0.3.0-replaces-invalid-csv")
+	if err != nil {
+		t.Fatal(err)
+	}
+	content, err := observedCatalog(manifests, csvs, "unique marker")
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg, err := declcfg.LoadReader(bytes.NewReader(content))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(cfg.Deprecations) != 1 || cfg.Deprecations[0].Package != "test-package" ||
+		len(cfg.Deprecations[0].Entries) != 1 || cfg.Deprecations[0].Entries[0].Message != "unique marker" ||
+		cfg.Deprecations[0].Entries[0].Reference.Schema != declcfg.SchemaPackage {
+		t.Fatalf("expected package deprecation marker, got %+v", cfg.Deprecations)
+	}
+}
 
 // TestComposeFBCDefaultsSingleChannel pins the legacy default-channel rule:
 // a manifest with one channel and no explicit default defaults to that
