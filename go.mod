@@ -419,3 +419,5 @@ tool (
 	sigs.k8s.io/controller-runtime/tools/setup-envtest
 	sigs.k8s.io/kind
 )
+
+replace github.com/operator-framework/api => github.com/perdasilva/api v0.27.1-0.20261214082130-ae7faecc5384

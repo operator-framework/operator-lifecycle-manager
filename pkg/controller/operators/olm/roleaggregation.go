@@ -6,6 +6,7 @@ import (
 
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	utilerrors "k8s.io/apimachinery/pkg/util/errors"
 	"k8s.io/apimachinery/pkg/util/sets"
 
@@ -125,4 +126,33 @@ func (a *Operator) providedAPIRoleAggregationNeedsSync(name string, key opregist
 		}
 	}
 	return false, utilerrors.NewAggregate(errs)
+}
+
+// getRoleAggregationCondition mirrors the DisabledCopiedCSVs condition: it is
+// True only when aggregation is disabled and every existing provided-API role
+// carries the aggregation labels dictated by the policy.
+func getRoleAggregationCondition(policy roleAggregationPolicy, rolesNeedSync bool) metav1.Condition {
+	condition := metav1.Condition{
+		Type:               operatorsv1.DisabledRoleAggregationConditionType,
+		LastTransitionTime: metav1.Now(),
+		Status:             metav1.ConditionFalse,
+	}
+
+	state := "enabled"
+	condition.Reason = "RoleAggregationEnabled"
+	if policy.disabled {
+		state = "disabled"
+		condition.Reason = "RoleAggregationDisabled"
+	}
+
+	if rolesNeedSync {
+		condition.Message = fmt.Sprintf("Role aggregation is %s and at least one provided API role does not match the policy", state)
+		return condition
+	}
+
+	condition.Message = fmt.Sprintf("Role aggregation is %s and all provided API roles match the policy", state)
+	if policy.disabled {
+		condition.Status = metav1.ConditionTrue
+	}
+	return condition
 }
