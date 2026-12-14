@@ -3,10 +3,12 @@ package olm
 import (
 	"fmt"
 	"strings"
+	"time"
 
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/types"
 	utilerrors "k8s.io/apimachinery/pkg/util/errors"
 	"k8s.io/apimachinery/pkg/util/sets"
 
@@ -126,6 +128,27 @@ func (a *Operator) providedAPIRoleAggregationNeedsSync(name string, key opregist
 		}
 	}
 	return false, utilerrors.NewAggregate(errs)
+}
+
+// olmConfigRequeueDelay gives role updates time to reach the informer cache
+// before the OLMConfig is re-evaluated, and coalesces bursts of updates.
+const olmConfigRequeueDelay = 5 * time.Second
+
+// requeueOLMConfig schedules a re-evaluation of the OLMConfig status. OLMConfig
+// reconciliation requeues CSVs whose provided-API roles do not match the role
+// aggregation policy, but nothing else re-triggers it once those CSVs have
+// relabeled their roles (the copied-CSV path only does so for CSVs whose
+// OperatorGroup targets other namespaces), which would leave the
+// DisabledRoleAggregation condition stale until the next resync.
+func (a *Operator) requeueOLMConfig() {
+	olmConfig, err := a.informersByNamespace[corev1.NamespaceAll].OLMConfigInformer.Lister().Get("cluster")
+	if err != nil {
+		if !apierrors.IsNotFound(err) {
+			a.logger.WithError(err).Warn("unable to requeue OLMConfig")
+		}
+		return
+	}
+	a.olmConfigQueue.AddAfter(types.NamespacedName{Namespace: olmConfig.GetNamespace(), Name: olmConfig.GetName()}, olmConfigRequeueDelay)
 }
 
 // getRoleAggregationCondition mirrors the DisabledCopiedCSVs condition: it is

@@ -3,6 +3,7 @@ package olm
 import (
 	"context"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/require"
 	rbacv1 "k8s.io/api/rbac/v1"
@@ -453,4 +454,68 @@ func TestSyncOLMConfigRoleAggregationCondition(t *testing.T) {
 				"%s condition must still be set", operatorsv1.DisabledCopiedCSVsConditionType)
 		})
 	}
+}
+
+// TestEnsureClusterRolesForCSVRequeuesOLMConfig verifies that relabeling a
+// provided-API role requeues the OLMConfig so its DisabledRoleAggregation
+// condition is re-evaluated once the roles converge. Without it, CSVs whose
+// OperatorGroup does not trigger the copied-CSV path (e.g. OwnNamespace, as
+// for packageserver) leave the condition stale until the next resync.
+func TestEnsureClusterRolesForCSVRequeuesOLMConfig(t *testing.T) {
+	olmConfigKey := types.NamespacedName{Name: "cluster"}
+	disabled := &operatorsv1.Features{RoleAggregation: operatorsv1.OLMConfigRoleAggregation{Disable: true}}
+	// drainInitialAdd consumes the OLMConfig informer's initial add event;
+	// the fake operator runs no workers, so it would otherwise stay queued.
+	drainInitialAdd := func(t *testing.T, op *Operator) {
+		t.Helper()
+		require.Eventually(t, func() bool { return op.olmConfigQueue.Len() == 1 }, 5*time.Second, 50*time.Millisecond)
+		key, _ := op.olmConfigQueue.Get()
+		op.olmConfigQueue.Done(key)
+		op.olmConfigQueue.Forget(key)
+	}
+
+	t.Run("relabeled roles requeue the OLMConfig", func(t *testing.T) {
+		ctx, cancel := context.WithCancel(context.TODO())
+		defer cancel()
+		csv := roleAggregationTestCSV("a", "ns-a", widgets)
+		op, err := NewFakeOperator(ctx,
+			withClientObjs(csv, roleAggregationTestOLMConfig(disabled)),
+			withPartialMetadata(widgets.crdPartial()),
+			// generated under the previous (aggregating) policy
+			withK8sObjs(mkGeneratedRole(t, widgets, widgets.roleName("edit"), "edit")),
+		)
+		require.NoError(t, err)
+		drainInitialAdd(t, op)
+
+		require.NoError(t, op.ensureClusterRolesForCSV(csv))
+
+		require.Eventually(t, func() bool { return op.olmConfigQueue.Len() == 1 }, 10*time.Second, 100*time.Millisecond,
+			"relabeling a role must requeue the OLMConfig")
+		key, _ := op.olmConfigQueue.Get()
+		require.Equal(t, olmConfigKey, key)
+	})
+
+	t.Run("converged roles do not requeue the OLMConfig", func(t *testing.T) {
+		ctx, cancel := context.WithCancel(context.TODO())
+		defer cancel()
+		csv := roleAggregationTestCSV("a", "ns-a", widgets)
+		op, err := NewFakeOperator(ctx,
+			withClientObjs(csv, roleAggregationTestOLMConfig(disabled)),
+			withPartialMetadata(widgets.crdPartial()),
+		)
+		require.NoError(t, err)
+		drainInitialAdd(t, op)
+
+		// First pass creates the roles (no relabel); wait for the cache so the
+		// second pass sees them as converged.
+		require.NoError(t, op.ensureClusterRolesForCSV(csv))
+		require.Eventually(t, func() bool {
+			_, err := op.lister.RbacV1().ClusterRoleLister().Get(widgets.roleName("edit"))
+			return err == nil
+		}, 5*time.Second, 50*time.Millisecond)
+		require.NoError(t, op.ensureClusterRolesForCSV(csv))
+
+		require.Never(t, func() bool { return op.olmConfigQueue.Len() > 0 }, 7*time.Second, 200*time.Millisecond,
+			"converged roles must not requeue the OLMConfig")
+	})
 }

@@ -14,7 +14,9 @@ import (
 	"github.com/operator-framework/operator-lifecycle-manager/test/e2e/ctx"
 )
 
-var _ = Describe("Disabling role aggregation", Label("DisablingRoleAggregation"), func() {
+// Serial: the specs toggle the cluster-wide OLMConfig, so they must not run
+// concurrently with each other or with other specs on parallel nodes.
+var _ = Describe("Disabling role aggregation", Serial, Label("DisablingRoleAggregation"), func() {
 	// expectRoleAggregationCondition waits for the OLMConfig to report the
 	// expected role aggregation condition. Converging can require OLM to
 	// relabel existing provided-API roles first, so allow for CSV resyncs.
