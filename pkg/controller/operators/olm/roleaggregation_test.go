@@ -3,9 +3,11 @@ package olm
 import (
 	"context"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/require"
 	rbacv1 "k8s.io/api/rbac/v1"
+	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/types"
@@ -338,5 +340,182 @@ func TestEnsureClusterRolesForCSVAggregationLabels(t *testing.T) {
 		// matching is keyed on group+kind alone.
 		require.NoError(t, op.ensureClusterRolesForCSV(csv))
 		assertLabels(t, op, widgetsV2, true)
+	})
+}
+
+// TestGetRoleAggregationCondition covers the OLMConfig status condition that
+// reports the observed role aggregation state, mirroring the
+// DisabledCopiedCSVs condition semantics: the condition is True only when
+// aggregation is disabled and every provided-API role matches the policy.
+func TestGetRoleAggregationCondition(t *testing.T) {
+	table := []struct {
+		name            string
+		disabled        bool
+		rolesNeedSync   bool
+		expectedStatus  metav1.ConditionStatus
+		expectedReason  string
+		expectedMessage string
+	}{
+		{
+			name:            "enabled and converged",
+			expectedStatus:  metav1.ConditionFalse,
+			expectedReason:  "RoleAggregationEnabled",
+			expectedMessage: "Role aggregation is enabled and all provided API roles match the policy",
+		},
+		{
+			name:            "enabled with drift",
+			rolesNeedSync:   true,
+			expectedStatus:  metav1.ConditionFalse,
+			expectedReason:  "RoleAggregationEnabled",
+			expectedMessage: "Role aggregation is enabled and at least one provided API role does not match the policy",
+		},
+		{
+			name:            "disabled and converged",
+			disabled:        true,
+			expectedStatus:  metav1.ConditionTrue,
+			expectedReason:  "RoleAggregationDisabled",
+			expectedMessage: "Role aggregation is disabled and all provided API roles match the policy",
+		},
+		{
+			name:            "disabled with drift",
+			disabled:        true,
+			rolesNeedSync:   true,
+			expectedStatus:  metav1.ConditionFalse,
+			expectedReason:  "RoleAggregationDisabled",
+			expectedMessage: "Role aggregation is disabled and at least one provided API role does not match the policy",
+		},
+	}
+	for _, tt := range table {
+		t.Run(tt.name, func(t *testing.T) {
+			condition := getRoleAggregationCondition(roleAggregationPolicy{disabled: tt.disabled}, tt.rolesNeedSync)
+			require.Equal(t, operatorsv1.DisabledRoleAggregationConditionType, condition.Type)
+			require.Equal(t, tt.expectedStatus, condition.Status)
+			require.Equal(t, tt.expectedReason, condition.Reason)
+			require.Equal(t, tt.expectedMessage, condition.Message)
+		})
+	}
+}
+
+// TestSyncOLMConfigRoleAggregationCondition verifies that syncOLMConfig
+// reports the observed role aggregation state on the OLMConfig status,
+// alongside (not instead of) the DisabledCopiedCSVs condition.
+func TestSyncOLMConfigRoleAggregationCondition(t *testing.T) {
+	deLabeledRoles := func(t *testing.T, a testAPI) []runtime.Object {
+		objs := []runtime.Object{}
+		for _, suffix := range Suffices {
+			role := mkGeneratedRole(t, a, a.roleName(suffix), suffix)
+			role.Labels = map[string]string{install.OLMManagedLabelKey: install.OLMManagedLabelValue}
+			objs = append(objs, role)
+		}
+		return objs
+	}
+	labeledRoles := func(t *testing.T, a testAPI) []runtime.Object {
+		objs := []runtime.Object{}
+		for _, suffix := range Suffices {
+			objs = append(objs, mkGeneratedRole(t, a, a.roleName(suffix), suffix))
+		}
+		return objs
+	}
+	disabled := &operatorsv1.Features{RoleAggregation: operatorsv1.OLMConfigRoleAggregation{Disable: true}}
+
+	table := []struct {
+		name           string
+		features       *operatorsv1.Features
+		roles          func(*testing.T, testAPI) []runtime.Object
+		expectedStatus metav1.ConditionStatus
+		expectedReason string
+	}{
+		{name: "enabled and converged", roles: labeledRoles, expectedStatus: metav1.ConditionFalse, expectedReason: "RoleAggregationEnabled"},
+		{name: "disabled and converged", features: disabled, roles: deLabeledRoles, expectedStatus: metav1.ConditionTrue, expectedReason: "RoleAggregationDisabled"},
+		{name: "disabled with roles still aggregated", features: disabled, roles: labeledRoles, expectedStatus: metav1.ConditionFalse, expectedReason: "RoleAggregationDisabled"},
+	}
+	for _, tt := range table {
+		t.Run(tt.name, func(t *testing.T) {
+			ctx, cancel := context.WithCancel(context.TODO())
+			defer cancel()
+			csv := roleAggregationTestCSV("a", "ns-a", widgets)
+			olmcfg := roleAggregationTestOLMConfig(tt.features)
+			op, err := NewFakeOperator(ctx,
+				withClientObjs(csv, olmcfg),
+				withPartialMetadata(widgets.crdPartial()),
+				withK8sObjs(tt.roles(t, widgets)...),
+			)
+			require.NoError(t, err)
+
+			require.NoError(t, op.syncOLMConfig(olmcfg))
+
+			updated, err := op.client.OperatorsV1().OLMConfigs().Get(ctx, "cluster", metav1.GetOptions{})
+			require.NoError(t, err)
+			condition := meta.FindStatusCondition(updated.Status.Conditions, operatorsv1.DisabledRoleAggregationConditionType)
+			require.NotNil(t, condition, "%s condition must be set", operatorsv1.DisabledRoleAggregationConditionType)
+			require.Equal(t, tt.expectedStatus, condition.Status)
+			require.Equal(t, tt.expectedReason, condition.Reason)
+			require.NotNil(t, meta.FindStatusCondition(updated.Status.Conditions, operatorsv1.DisabledCopiedCSVsConditionType),
+				"%s condition must still be set", operatorsv1.DisabledCopiedCSVsConditionType)
+		})
+	}
+}
+
+// TestEnsureClusterRolesForCSVRequeuesOLMConfig verifies that relabeling a
+// provided-API role requeues the OLMConfig so its DisabledRoleAggregation
+// condition is re-evaluated once the roles converge. Without it, CSVs whose
+// OperatorGroup does not trigger the copied-CSV path (e.g. OwnNamespace, as
+// for packageserver) leave the condition stale until the next resync.
+func TestEnsureClusterRolesForCSVRequeuesOLMConfig(t *testing.T) {
+	olmConfigKey := types.NamespacedName{Name: "cluster"}
+	disabled := &operatorsv1.Features{RoleAggregation: operatorsv1.OLMConfigRoleAggregation{Disable: true}}
+	// drainInitialAdd consumes the OLMConfig informer's initial add event;
+	// the fake operator runs no workers, so it would otherwise stay queued.
+	drainInitialAdd := func(t *testing.T, op *Operator) {
+		t.Helper()
+		require.Eventually(t, func() bool { return op.olmConfigQueue.Len() == 1 }, 5*time.Second, 50*time.Millisecond)
+		key, _ := op.olmConfigQueue.Get()
+		op.olmConfigQueue.Done(key)
+		op.olmConfigQueue.Forget(key)
+	}
+
+	t.Run("relabeled roles requeue the OLMConfig", func(t *testing.T) {
+		ctx, cancel := context.WithCancel(context.TODO())
+		defer cancel()
+		csv := roleAggregationTestCSV("a", "ns-a", widgets)
+		op, err := NewFakeOperator(ctx,
+			withClientObjs(csv, roleAggregationTestOLMConfig(disabled)),
+			withPartialMetadata(widgets.crdPartial()),
+			// generated under the previous (aggregating) policy
+			withK8sObjs(mkGeneratedRole(t, widgets, widgets.roleName("edit"), "edit")),
+		)
+		require.NoError(t, err)
+		drainInitialAdd(t, op)
+
+		require.NoError(t, op.ensureClusterRolesForCSV(csv))
+
+		require.Eventually(t, func() bool { return op.olmConfigQueue.Len() == 1 }, 10*time.Second, 100*time.Millisecond,
+			"relabeling a role must requeue the OLMConfig")
+		key, _ := op.olmConfigQueue.Get()
+		require.Equal(t, olmConfigKey, key)
+	})
+
+	t.Run("converged roles do not requeue the OLMConfig", func(t *testing.T) {
+		ctx, cancel := context.WithCancel(context.TODO())
+		defer cancel()
+		csv := roleAggregationTestCSV("a", "ns-a", widgets)
+		op, err := NewFakeOperator(ctx,
+			withClientObjs(csv, roleAggregationTestOLMConfig(disabled)),
+			withPartialMetadata(widgets.crdPartial()),
+		)
+		require.NoError(t, err)
+		drainInitialAdd(t, op)
+
+		// First pass creates the roles (no relabel); wait for the cache so the
+		// second pass sees them as converged.
+		require.NoError(t, op.ensureClusterRolesForCSV(csv))
+		require.Eventually(t, func() bool {
+			_, err := op.lister.RbacV1().ClusterRoleLister().Get(widgets.roleName("edit"))
+			return err == nil
+		}, 5*time.Second, 50*time.Millisecond)
+		require.NoError(t, op.ensureClusterRolesForCSV(csv))
+
+		require.Never(t, func() bool { return op.olmConfigQueue.Len() > 0 }, 7*time.Second, 200*time.Millisecond,
+			"converged roles must not requeue the OLMConfig")
 	})
 }

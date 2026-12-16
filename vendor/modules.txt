@@ -1222,7 +1222,7 @@ github.com/openshift/client-go/config/listers/config/v1alpha2
 # github.com/openshift/library-go v0.0.0-20261019145849-b3e46fec8a08
 ## explicit; go 1.26.0
 github.com/openshift/library-go/pkg/crypto
-# github.com/operator-framework/api v0.47.1
+# github.com/operator-framework/api v0.47.1 => github.com/perdasilva/api v0.27.1-0.20261214082130-ae7faecc5384
 ## explicit; go 1.26.3
 github.com/operator-framework/api/crds
 github.com/operator-framework/api/pkg/constraints
@@ -3536,3 +3536,4 @@ sigs.k8s.io/structured-merge-diff/v6/value
 sigs.k8s.io/yaml
 sigs.k8s.io/yaml/goyaml.v3
 sigs.k8s.io/yaml/kyaml
+# github.com/operator-framework/api => github.com/perdasilva/api v0.27.1-0.20261214082130-ae7faecc5384

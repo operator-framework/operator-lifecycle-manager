@@ -1612,12 +1612,15 @@ func (a *Operator) syncOLMConfig(obj interface{}) (syncError error) {
 		errs = append(errs, fmt.Errorf("listing all non-copied CSVs: %w", err))
 	}
 	roleAggregation := newRoleAggregationPolicy(olmConfig)
+	// Only provided-API role drift contributes to the role aggregation status condition.
+	rolesNeedSync := false
 	for _, csv := range nonCopiedCSVs {
 		needsSync, err := a.csvRoleAggregationNeedsSync(csv, roleAggregation)
 		if err != nil {
 			errs = append(errs, fmt.Errorf("checking role aggregation for CSV %s/%s: %w", csv.GetNamespace(), csv.GetName(), err))
 		}
 		if needsSync {
+			rolesNeedSync = true
 			key := types.NamespacedName{Namespace: csv.GetNamespace(), Name: csv.GetName()}
 			if err := a.csvQueueSet.Requeue(csv.GetNamespace(), csv.GetName()); err != nil {
 				errs = append(errs, fmt.Errorf("requeueing CSV %s: %w", key, err))
@@ -1686,10 +1689,18 @@ func (a *Operator) syncOLMConfig(obj interface{}) (syncError error) {
 		}
 	}
 
-	// Update the olmConfig status if it has changed.
-	condition := getCopiedCSVsCondition(olmConfig.CopiedCSVsAreEnabled(), copiesNeedSync)
-	if !isStatusConditionPresentAndAreTypeReasonMessageStatusEqual(olmConfig.Status.Conditions, condition) {
-		meta.SetStatusCondition(&olmConfig.Status.Conditions, condition)
+	// Update the olmConfig status if any condition has changed.
+	statusChanged := false
+	for _, condition := range []metav1.Condition{
+		getCopiedCSVsCondition(olmConfig.CopiedCSVsAreEnabled(), copiesNeedSync),
+		getRoleAggregationCondition(roleAggregation, rolesNeedSync),
+	} {
+		if !isStatusConditionPresentAndAreTypeReasonMessageStatusEqual(olmConfig.Status.Conditions, condition) {
+			meta.SetStatusCondition(&olmConfig.Status.Conditions, condition)
+			statusChanged = true
+		}
+	}
+	if statusChanged {
 		if _, err := a.client.OperatorsV1().OLMConfigs().UpdateStatus(context.TODO(), olmConfig, metav1.UpdateOptions{}); err != nil {
 			errs = append(errs, err)
 		}

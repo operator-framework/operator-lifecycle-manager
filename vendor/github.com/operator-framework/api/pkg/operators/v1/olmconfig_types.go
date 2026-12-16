@@ -8,6 +8,11 @@ import (
 
 const (
 	DisabledCopiedCSVsConditionType = "DisabledCopiedCSVs"
+	// DisabledRoleAggregationConditionType is the OLMConfig status condition
+	// that reports the observed state of the roleAggregation feature. It is
+	// True only when role aggregation is disabled and every provided API
+	// ClusterRole carries the aggregation labels dictated by the feature.
+	DisabledRoleAggregationConditionType = "DisabledRoleAggregation"
 )
 
 // OLMConfigSpec is the spec for an OLMConfig resource.

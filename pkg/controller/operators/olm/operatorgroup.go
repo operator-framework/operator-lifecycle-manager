@@ -429,6 +429,9 @@ func (a *Operator) ensureProvidedAPIClusterRole(namePrefix, suffix string, verbs
 		a.logger.WithError(err).Errorf("Update existing cluster role failed: %v", clusterRole)
 		return err
 	}
+	// The update may have converged the role to the role aggregation policy;
+	// re-evaluate the OLMConfig DisabledRoleAggregation condition.
+	a.requeueOLMConfig()
 	return nil
 }
 
