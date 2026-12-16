@@ -158,14 +158,23 @@ var _ = Describe("Install Plan", Label("InstallPlan"), func() {
 			Eventually(func() error {
 				return client.IgnoreNotFound(ctx.Ctx().Client().Delete(context.Background(), &csv))
 			}).Should(Succeed())
+			deprecatedCRD := &apiextensionsv1.CustomResourceDefinition{
+				ObjectMeta: metav1.ObjectMeta{
+					Name: "deprecateds.operators.io.operator-framework",
+				},
+			}
 			Eventually(func() error {
-				deprecatedCRD := &apiextensionsv1.CustomResourceDefinition{
-					ObjectMeta: metav1.ObjectMeta{
-						Name: "deprecateds.operators.io.operator-framework",
-					},
-				}
 				return client.IgnoreNotFound(ctx.Ctx().Client().Delete(context.Background(), deprecatedCRD))
 			}).Should(Succeed())
+			// Wait for the CRD to actually be gone: CRD deletion is
+			// asynchronous, and the next spec in this Context re-creates
+			// the same fixed-name CRD in its BeforeEach — creating while
+			// the old one is still terminating fails with
+			// "object is being deleted".
+			Eventually(func() bool {
+				err := ctx.Ctx().Client().Get(context.Background(), client.ObjectKeyFromObject(deprecatedCRD), deprecatedCRD)
+				return apierrors.IsNotFound(err)
+			}).Should(BeTrue())
 		})
 
 		It("creates an Event surfacing the deprecation warning", func() {
@@ -3143,7 +3152,10 @@ var _ = Describe("Install Plan", Label("InstallPlan"), func() {
 					},
 					Spec: operatorsv1alpha1.CatalogSourceSpec{
 						SourceType: operatorsv1alpha1.SourceTypeGrpc,
-						Address:    dependentCatalogSource.Status.RegistryServiceStatus.Address(),
+						// Point at the address OLM itself is connected to —
+						// the MagicCatalog service backing the dependent
+						// catalog source.
+						Address: dependentCatalogSource.Status.GRPCConnectionState.Address,
 						GrpcPodConfig: &operatorsv1alpha1.GrpcPodConfig{
 							SecurityContextConfig: operatorsv1alpha1.Restricted,
 						},

@@ -1,7 +1,6 @@
 package e2e
 
 import (
-	"bytes"
 	"context"
 	"fmt"
 	"os"
@@ -9,7 +8,6 @@ import (
 	"strings"
 	"time"
 
-	"github.com/ghodss/yaml"
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
 	gtypes "github.com/onsi/gomega/types"
@@ -22,26 +20,21 @@ import (
 	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
 	apiextensionsv1 "k8s.io/apiextensions-apiserver/pkg/apis/apiextensions/v1"
-	extScheme "k8s.io/apiextensions-apiserver/pkg/client/clientset/clientset/scheme"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/fields"
-	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/runtime/schema"
-	k8sjson "k8s.io/apimachinery/pkg/runtime/serializer/json"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/apimachinery/pkg/util/wait"
 	"k8s.io/apimachinery/pkg/watch"
 	"k8s.io/apiserver/pkg/storage/names"
 	"k8s.io/client-go/dynamic"
-	k8sscheme "k8s.io/client-go/kubernetes/scheme"
 	"k8s.io/client-go/rest"
 	k8scontrollerclient "sigs.k8s.io/controller-runtime/pkg/client"
 
 	"github.com/operator-framework/operator-lifecycle-manager/pkg/api/client/clientset/versioned"
 	"github.com/operator-framework/operator-lifecycle-manager/pkg/controller/bundle"
-	"github.com/operator-framework/operator-lifecycle-manager/pkg/controller/install"
 	"github.com/operator-framework/operator-lifecycle-manager/pkg/controller/registry"
 	controllerclient "github.com/operator-framework/operator-lifecycle-manager/pkg/lib/controller-runtime/client"
 	"github.com/operator-framework/operator-lifecycle-manager/pkg/lib/operatorclient"
@@ -652,29 +645,11 @@ func createInternalCatalogSource(
 	crds []apiextensionsv1.CustomResourceDefinition,
 	csvs []operatorsv1alpha1.ClusterServiceVersion,
 ) (*operatorsv1alpha1.CatalogSource, cleanupFunc) {
-	configMap, configMapCleanup := createConfigMapForCatalogData(c, name, namespace, manifests, crds, csvs)
-
-	// Create an internal CatalogSource custom resource pointing to the ConfigMap
-	catalogSource := &operatorsv1alpha1.CatalogSource{
-		TypeMeta: metav1.TypeMeta{
-			Kind:       operatorsv1alpha1.CatalogSourceKind,
-			APIVersion: operatorsv1alpha1.CatalogSourceCRDAPIVersion,
-		},
-		ObjectMeta: metav1.ObjectMeta{
-			Name:      name,
-			Namespace: namespace,
-		},
-		Spec: operatorsv1alpha1.CatalogSourceSpec{
-			SourceType: "internal",
-			ConfigMap:  configMap.GetName(),
-			GrpcPodConfig: &operatorsv1alpha1.GrpcPodConfig{
-				SecurityContextConfig: operatorsv1alpha1.Restricted,
-			},
-		},
-	}
-
-	ctx.Ctx().Logf("Creating catalog source %s in namespace %s...", name, namespace)
-	catalogSource, err := crc.OperatorsV1alpha1().CatalogSources(namespace).Create(context.Background(), catalogSource, metav1.CreateOptions{})
+	// Create a CatalogSource backed by an FBC catalog image built from the
+	// given content. Legacy ConfigMap-backed catalog sources are no longer
+	// supported; the FBC catalog serves the same operator content.
+	ctx.Ctx().Logf("Building FBC catalog for catalog source %s in namespace %s...", name, namespace)
+	catalogSource, err := createFBCCatalogSource(crc, name, namespace, manifests, crds, csvs)
 	if err != nil && !apierrors.IsAlreadyExists(err) {
 		Expect(err).ToNot(HaveOccurred())
 	}
@@ -682,7 +657,7 @@ func createInternalCatalogSource(
 
 	cleanupInternalCatalogSource := func() {
 		ctx.Ctx().Logf("Cleaning catalog source %s", name)
-		configMapCleanup()
+		cleanupMagicCatalog(namespace, name)
 		buildCatalogSourceCleanupFunc(c, crc, namespace, catalogSource)()
 		ctx.Ctx().Logf("Done cleaning catalog source %s", name)
 	}
@@ -698,37 +673,18 @@ func createInternalCatalogSourceWithPriority(c operatorclient.ClientInterface,
 	csvs []operatorsv1alpha1.ClusterServiceVersion,
 	priority int,
 ) (*operatorsv1alpha1.CatalogSource, cleanupFunc) {
-	configMap, configMapCleanup := createConfigMapForCatalogData(c, name, namespace, manifests, crds, csvs)
-	// Create an internal CatalogSource custom resource pointing to the ConfigMap
-	catalogSource := &operatorsv1alpha1.CatalogSource{
-		TypeMeta: metav1.TypeMeta{
-			Kind:       operatorsv1alpha1.CatalogSourceKind,
-			APIVersion: operatorsv1alpha1.CatalogSourceCRDAPIVersion,
-		},
-		ObjectMeta: metav1.ObjectMeta{
-			Name:      name,
-			Namespace: namespace,
-		},
-		Spec: operatorsv1alpha1.CatalogSourceSpec{
-			SourceType: "internal",
-			ConfigMap:  configMap.GetName(),
-			Priority:   priority,
-			GrpcPodConfig: &operatorsv1alpha1.GrpcPodConfig{
-				SecurityContextConfig: operatorsv1alpha1.Restricted,
-			},
-		},
-	}
-	catalogSource.SetNamespace(namespace)
-
-	ctx.Ctx().Logf("Creating catalog source %s in namespace %s...", name, namespace)
-	catalogSource, err := crc.OperatorsV1alpha1().CatalogSources(namespace).Create(context.Background(), catalogSource, metav1.CreateOptions{})
+	// Create a CatalogSource backed by an FBC catalog built from the
+	// given content, with the priority applied at creation so no
+	// subscriber can first observe the default priority.
+	ctx.Ctx().Logf("Building FBC catalog for catalog source %s in namespace %s...", name, namespace)
+	catalogSource, err := deployFBCCatalogSource(crc, name, namespace, &priority, manifests, crds, csvs)
 	if err != nil && !apierrors.IsAlreadyExists(err) {
 		Expect(err).ToNot(HaveOccurred())
 	}
 	ctx.Ctx().Logf("Catalog source %s created", name)
 
 	cleanupInternalCatalogSource := func() {
-		configMapCleanup()
+		cleanupMagicCatalog(namespace, name)
 		buildCatalogSourceCleanupFunc(c, crc, namespace, catalogSource)()
 	}
 	return catalogSource, cleanupInternalCatalogSource
@@ -744,185 +700,21 @@ func createV1CRDInternalCatalogSource(
 	crds []apiextensionsv1.CustomResourceDefinition,
 	csvs []operatorsv1alpha1.ClusterServiceVersion,
 ) (*operatorsv1alpha1.CatalogSource, cleanupFunc) {
-	configMap, configMapCleanup := createV1CRDConfigMapForCatalogData(t, c, name, namespace, manifests, crds, csvs)
-
-	// Create an internal CatalogSource custom resource pointing to the ConfigMap
-	catalogSource := &operatorsv1alpha1.CatalogSource{
-		TypeMeta: metav1.TypeMeta{
-			Kind:       operatorsv1alpha1.CatalogSourceKind,
-			APIVersion: operatorsv1alpha1.CatalogSourceCRDAPIVersion,
-		},
-		ObjectMeta: metav1.ObjectMeta{
-			Name:      name,
-			Namespace: namespace,
-		},
-		Spec: operatorsv1alpha1.CatalogSourceSpec{
-			SourceType: "internal",
-			ConfigMap:  configMap.GetName(),
-			GrpcPodConfig: &operatorsv1alpha1.GrpcPodConfig{
-				SecurityContextConfig: operatorsv1alpha1.Restricted,
-			},
-		},
-	}
-	catalogSource.SetNamespace(namespace)
-
-	ctx.Ctx().Logf("Creating catalog source %s in namespace %s...", name, namespace)
-	catalogSource, err := crc.OperatorsV1alpha1().CatalogSources(namespace).Create(context.Background(), catalogSource, metav1.CreateOptions{})
+	// Create a CatalogSource backed by an FBC catalog built from the
+	// given content. The v1 CRD serialization distinction is irrelevant for
+	// FBC bundles: manifests are carried verbatim.
+	ctx.Ctx().Logf("Building FBC catalog for catalog source %s in namespace %s...", name, namespace)
+	catalogSource, err := createFBCCatalogSource(crc, name, namespace, manifests, crds, csvs)
 	if err != nil && !apierrors.IsAlreadyExists(err) {
 		require.NoError(t, err)
 	}
 	ctx.Ctx().Logf("Catalog source %s created", name)
 
 	cleanupInternalCatalogSource := func() {
-		configMapCleanup()
+		cleanupMagicCatalog(namespace, name)
 		buildCatalogSourceCleanupFunc(c, crc, namespace, catalogSource)()
 	}
 	return catalogSource, cleanupInternalCatalogSource
-}
-
-func createConfigMapForCatalogData(
-	c operatorclient.ClientInterface,
-	name,
-	namespace string,
-	manifests []registry.PackageManifest,
-	crds []apiextensionsv1.CustomResourceDefinition,
-	csvs []operatorsv1alpha1.ClusterServiceVersion,
-) (*corev1.ConfigMap, cleanupFunc) {
-	// Create a config map containing the PackageManifests and CSVs
-	configMapName := fmt.Sprintf("%s-configmap", name)
-	catalogConfigMap := &corev1.ConfigMap{
-		ObjectMeta: metav1.ObjectMeta{
-			Name:      configMapName,
-			Namespace: namespace,
-			Labels:    map[string]string{install.OLMManagedLabelKey: install.OLMManagedLabelValue},
-		},
-		Data: map[string]string{},
-	}
-	catalogConfigMap.SetNamespace(namespace)
-
-	// Add raw manifests
-	if manifests != nil {
-		manifestsRaw, err := yaml.Marshal(manifests)
-		Expect(err).ToNot(HaveOccurred())
-		catalogConfigMap.Data[registry.ConfigMapPackageName] = string(manifestsRaw)
-	}
-
-	// Add raw CRDs
-	var crdsRaw []byte
-	if crds != nil {
-		crdStrings := []string{}
-		for _, crd := range crds {
-			crdStrings = append(crdStrings, serializeCRD(crd))
-		}
-		var err error
-		crdsRaw, err = yaml.Marshal(crdStrings)
-		Expect(err).ToNot(HaveOccurred())
-	}
-	catalogConfigMap.Data[registry.ConfigMapCRDName] = strings.Replace(string(crdsRaw), "- |\n  ", "- ", -1)
-
-	// Add raw CSVs
-	if csvs != nil {
-		csvsRaw, err := yaml.Marshal(csvs)
-		Expect(err).ToNot(HaveOccurred())
-		catalogConfigMap.Data[registry.ConfigMapCSVName] = string(csvsRaw)
-	}
-
-	createdConfigMap, err := c.KubernetesInterface().CoreV1().ConfigMaps(namespace).Create(context.Background(), catalogConfigMap, metav1.CreateOptions{})
-	if err != nil && !apierrors.IsAlreadyExists(err) {
-		Expect(err).ToNot(HaveOccurred())
-	}
-	return createdConfigMap, buildConfigMapCleanupFunc(c, namespace, createdConfigMap)
-}
-
-func createV1CRDConfigMapForCatalogData(
-	t GinkgoTInterface,
-	c operatorclient.ClientInterface,
-	name,
-	namespace string,
-	manifests []registry.PackageManifest,
-	crds []apiextensionsv1.CustomResourceDefinition,
-	csvs []operatorsv1alpha1.ClusterServiceVersion,
-) (*corev1.ConfigMap, cleanupFunc) {
-	// Create a config map containing the PackageManifests and CSVs
-	configMapName := fmt.Sprintf("%s-configmap", name)
-	catalogConfigMap := &corev1.ConfigMap{
-		ObjectMeta: metav1.ObjectMeta{
-			Name:      configMapName,
-			Namespace: namespace,
-			Labels:    map[string]string{install.OLMManagedLabelKey: install.OLMManagedLabelValue},
-		},
-		Data: map[string]string{},
-	}
-	catalogConfigMap.SetNamespace(namespace)
-
-	// Add raw manifests
-	if manifests != nil {
-		manifestsRaw, err := yaml.Marshal(manifests)
-		require.NoError(t, err)
-		catalogConfigMap.Data[registry.ConfigMapPackageName] = string(manifestsRaw)
-	}
-
-	// Add raw CRDs
-	var crdsRaw []byte
-	if crds != nil {
-		crdStrings := []string{}
-		for _, crd := range crds {
-			crdStrings = append(crdStrings, serializeV1CRD(t, &crd))
-		}
-		var err error
-		crdsRaw, err = yaml.Marshal(crdStrings)
-		require.NoError(t, err)
-	}
-	catalogConfigMap.Data[registry.ConfigMapCRDName] = strings.Replace(string(crdsRaw), "- |\n  ", "- ", -1)
-
-	// Add raw CSVs
-	if csvs != nil {
-		csvsRaw, err := yaml.Marshal(csvs)
-		require.NoError(t, err)
-		catalogConfigMap.Data[registry.ConfigMapCSVName] = string(csvsRaw)
-	}
-
-	createdConfigMap, err := c.KubernetesInterface().CoreV1().ConfigMaps(namespace).Create(context.Background(), catalogConfigMap, metav1.CreateOptions{})
-	if err != nil && !apierrors.IsAlreadyExists(err) {
-		require.NoError(t, err)
-	}
-	return createdConfigMap, buildConfigMapCleanupFunc(c, namespace, createdConfigMap)
-}
-
-func serializeCRD(crd apiextensionsv1.CustomResourceDefinition) string {
-	scheme := runtime.NewScheme()
-
-	Expect(extScheme.AddToScheme(scheme)).Should(Succeed())
-	Expect(k8sscheme.AddToScheme(scheme)).Should(Succeed())
-	Expect(apiextensionsv1.AddToScheme(scheme)).Should(Succeed())
-
-	out := &apiextensionsv1.CustomResourceDefinition{}
-	Expect(scheme.Convert(&crd, out, nil)).To(Succeed())
-	out.TypeMeta = metav1.TypeMeta{
-		Kind:       "CustomResourceDefinition",
-		APIVersion: "apiextensions.k8s.io/v1",
-	}
-
-	// set up object serializer
-	serializer := k8sjson.NewYAMLSerializer(k8sjson.DefaultMetaFactory, scheme, scheme)
-
-	// create an object manifest
-	var manifest bytes.Buffer
-	Expect(serializer.Encode(out, &manifest)).To(Succeed())
-	return manifest.String()
-}
-
-func serializeV1CRD(t GinkgoTInterface, crd *apiextensionsv1.CustomResourceDefinition) string {
-	scheme := runtime.NewScheme()
-	require.NoError(t, apiextensionsv1.AddToScheme(scheme))
-
-	// set up object serializer
-	serializer := k8sjson.NewYAMLSerializer(k8sjson.DefaultMetaFactory, scheme, scheme)
-
-	// create an object manifest
-	var manifest bytes.Buffer
-	require.NoError(t, serializer.Encode(crd, &manifest))
-	return manifest.String()
 }
 
 func createCR(c operatorclient.ClientInterface, item *unstructured.Unstructured, apiGroup, version, namespace, resourceKind, resourceName string) (cleanupFunc, error) {

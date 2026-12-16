@@ -3,6 +3,7 @@ package e2e
 import (
 	"context"
 	"embed"
+	"encoding/json"
 	"fmt"
 	"path/filepath"
 
@@ -20,6 +21,7 @@ import (
 	"github.com/operator-framework/operator-lifecycle-manager/pkg/api/client/clientset/versioned"
 	operatorsscheme "github.com/operator-framework/operator-lifecycle-manager/pkg/api/client/clientset/versioned/scheme"
 	"github.com/operator-framework/operator-lifecycle-manager/test/e2e/ctx"
+	"github.com/operator-framework/operator-registry/v2/alpha/declcfg"
 )
 
 //go:embed testdata/fail-forward
@@ -97,30 +99,40 @@ func deployCatalogSource(namespace, name string, packages ...string) (func(), er
 }
 
 func updateCatalogSource(namespace, name string, packages ...string) (func(), error) {
-	By("removing the existing catalog source")
-	if err := ctx.Ctx().OperatorClient().OperatorsV1alpha1().CatalogSources(namespace).Delete(context.Background(), name, metav1.DeleteOptions{}); err != nil {
-		return nil, err
+	pms, csvs, err := loadData(packages...)
+	if err != nil {
+		return nil, fmt.Errorf("failed to load data: %w", err)
 	}
 
-	By("removing the previous catalog source pod(s)")
-	Eventually(func() (bool, error) {
-		listOpts := metav1.ListOptions{
-			LabelSelector: "olm.catalogSource=" + name,
-			FieldSelector: "status.phase=Running",
-		}
-		fetched, err := ctx.Ctx().KubeClient().KubernetesInterface().CoreV1().Pods(namespace).List(context.Background(), listOpts)
-		if err != nil {
-			return false, err
-		}
-		if len(fetched.Items) == 0 {
-			return true, nil
-		}
-		ctx.Ctx().Logf("waiting for the catalog source %s pod to be deleted...", fetched.Items[0].GetName())
-		return false, nil
-	}).Should(BeTrue())
+	By("updating the catalog content")
+	if _, err := updateFBCCatalog(ctx.Ctx().OperatorClient(), name, namespace, pms, []apiextensionsv1.CustomResourceDefinition{}, csvs); err != nil {
+		return nil, err
+	}
+	return func() {
+		cleanupMagicCatalog(namespace, name)
+	}, nil
+}
 
-	By("updating the catalog with a new bundle images")
-	return deployCatalogSource(namespace, name, packages...)
+// observedCatalog adds a package deprecation marker to this test's update.
+// The subscription condition for that marker can only be produced after the
+// catalog operator has read the updated source into its resolver cache.
+func observedCatalog(manifests []registry.PackageManifest, csvs []operatorsv1alpha1.ClusterServiceVersion, marker string) ([]byte, error) {
+	deprecation, err := json.Marshal(declcfg.Deprecation{
+		Schema:  declcfg.SchemaDeprecation,
+		Package: "test-package",
+		Entries: []declcfg.DeprecationEntry{{
+			Reference: declcfg.PackageScopedReference{Schema: declcfg.SchemaPackage},
+			Message:   marker,
+		}},
+	})
+	if err != nil {
+		return nil, err
+	}
+	content := append(composeFBC(manifests, nil, csvs), append(deprecation, '\n')...)
+	if len(content)+len(indexIgnoreValue) > fbcContentLimit {
+		return nil, fmt.Errorf("catalog with observation marker exceeds ConfigMap limit")
+	}
+	return content, nil
 }
 
 var _ = Describe("Fail Forward Upgrades", Label("FailForward"), func() {
@@ -264,7 +276,7 @@ var _ = Describe("Fail Forward Upgrades", Label("FailForward"), func() {
 
 		It("[FLAKE] eventually reports a successful state when using skip ranges", func() {
 			By("updating the catalog with a fixed v0.3.0 bundle")
-			cleanup, deployError := updateCatalogSource(generatedNamespace.GetName(), catalogSourceName, "v0.1.0", "v0.2.0-invalid-csv", "v0.3.0-skip-range")
+			cleanup, deployError := updateCatalogSource(generatedNamespace.GetName(), catalogSourceName, "v0.3.0-skip-range")
 			Expect(deployError).To(BeNil())
 			if cleanup != nil {
 				cleanups = append(cleanups, cleanup)
@@ -305,12 +317,28 @@ var _ = Describe("Fail Forward Upgrades", Label("FailForward"), func() {
 			Expect(err).To(BeNil())
 		})
 		It("eventually reports a failed state when using replaces", func() {
-			By("updating the catalog with a fixed v0.3.0 bundle")
-			cleanup, deployError := updateCatalogSource(generatedNamespace.GetName(), catalogSourceName, "v0.1.0", "v0.2.0-invalid-csv", "v0.3.0-replaces-invalid-csv")
-			Expect(deployError).To(BeNil())
-			if cleanup != nil {
-				cleanups = append(cleanups, cleanup)
-			}
+			By("updating the catalog with a source-specific observation marker")
+			manifests, csvs, err := loadData("v0.1.0", "v0.2.0-invalid-csv", "v0.3.0-replaces-invalid-csv")
+			Expect(err).NotTo(HaveOccurred())
+			marker := "updated catalog observed for " + catalogSourceName
+			content, err := observedCatalog(manifests, csvs, marker)
+			Expect(err).NotTo(HaveOccurred())
+			provider, err := NewRawFileBasedCatalogProvider(string(content))
+			Expect(err).NotTo(HaveOccurred())
+			catalog := NewMagicCatalog(c, generatedNamespace.GetName(), catalogSourceName, provider)
+			Expect(catalog.UpdateCatalog(context.Background(), provider)).To(Succeed())
+
+			// The deprecation is present only in the updated catalog. Its
+			// subscription condition comes from the catalog operator's
+			// resolver cache, not merely the replacement pod's readiness.
+			By("waiting for the resolver to observe the updated catalog")
+			Eventually(func(g Gomega) {
+				current := &operatorsv1alpha1.Subscription{}
+				g.Expect(c.Get(context.Background(), client.ObjectKeyFromObject(subscription), current)).To(Succeed())
+				condition := current.Status.GetCondition(operatorsv1alpha1.SubscriptionPackageDeprecated)
+				g.Expect(condition.Status).To(Equal(corev1.ConditionTrue))
+				g.Expect(condition.Message).To(Equal("olm.package/test-package: " + marker))
+			}).Should(Succeed())
 
 			By("waiting for the subscription to maintain the example-operator.v0.2.0&invalid status.currentCSV")
 			Consistently(subscriptionCurrentCSVGetter(crclient, subscription.GetNamespace(), subscription.GetName())).Should(Equal("example-operator.v0.2.0&invalid"))

@@ -29,7 +29,6 @@ import (
 	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/labels"
-	"k8s.io/apimachinery/pkg/types"
 	networkingv1ac "k8s.io/client-go/applyconfigurations/networking/v1"
 
 	"github.com/operator-framework/api/pkg/lib/version"
@@ -39,7 +38,6 @@ import (
 	"github.com/operator-framework/operator-lifecycle-manager/pkg/controller/registry"
 	"github.com/operator-framework/operator-lifecycle-manager/pkg/lib/catalogsource"
 	"github.com/operator-framework/operator-lifecycle-manager/pkg/lib/operatorclient"
-	"github.com/operator-framework/operator-lifecycle-manager/pkg/lib/ownerutil"
 	"github.com/operator-framework/operator-lifecycle-manager/test/e2e/ctx"
 )
 
@@ -77,67 +75,6 @@ var _ = Describe("Starting CatalogSource e2e tests", Label("CatalogSource"), fun
 
 	AfterEach(func() {
 		TeardownNamespace(generatedNamespace.GetName())
-	})
-
-	It("loading between restarts", func() {
-		By("create a simple catalogsource")
-		packageName := genName("nginx")
-		stableChannel := "stable"
-		packageStable := packageName + "-stable"
-		manifests := []registry.PackageManifest{
-			{
-				PackageName: packageName,
-				Channels: []registry.PackageChannel{
-					{Name: stableChannel, CurrentCSVName: packageStable},
-				},
-				DefaultChannelName: stableChannel,
-			},
-		}
-
-		crd := newCRD(genName("ins-"))
-		csv := newCSV(packageStable, generatedNamespace.GetName(), "", semver.MustParse("0.1.0"), []apiextensionsv1.CustomResourceDefinition{crd}, nil, nil)
-
-		defer func() {
-			Eventually(func() error {
-				return client.IgnoreNotFound(ctx.Ctx().Client().Delete(context.Background(), &crd))
-			}).Should(Succeed())
-			Eventually(func() error {
-				return client.IgnoreNotFound(ctx.Ctx().Client().Delete(context.Background(), &csv))
-			}).Should(Succeed())
-		}()
-
-		catalogSourceName := genName("mock-ocs-")
-		_, cleanupSource := createInternalCatalogSource(c, crc, catalogSourceName, generatedNamespace.GetName(), manifests, []apiextensionsv1.CustomResourceDefinition{crd}, []v1alpha1.ClusterServiceVersion{csv})
-		defer cleanupSource()
-
-		By("ensure the mock catalog exists and has been synced by the catalog operator")
-		catalogSource, err := fetchCatalogSourceOnStatus(crc, catalogSourceName, generatedNamespace.GetName(), catalogSourceRegistryPodSynced())
-		Expect(err).ShouldNot(HaveOccurred())
-
-		By("get catalog operator deployment")
-		deployment, err := getOperatorDeployment(c, operatorNamespace, labels.Set{"app": "catalog-operator"})
-		Expect(err).ShouldNot(HaveOccurred())
-		Expect(deployment).ToNot(BeNil(), "Could not find catalog operator deployment")
-
-		By("rescale catalog operator")
-		By("Rescaling catalog operator...")
-		err = rescaleDeployment(c, deployment)
-		Expect(err).ShouldNot(HaveOccurred(), "Could not rescale catalog operator")
-		By("Catalog operator rescaled")
-
-		By("check for last synced update to catalogsource")
-		By("Checking for catalogsource lastSync updates")
-		_, err = fetchCatalogSourceOnStatus(crc, catalogSourceName, generatedNamespace.GetName(), func(cs *v1alpha1.CatalogSource) bool {
-			before := catalogSource.Status.GRPCConnectionState
-			after := cs.Status.GRPCConnectionState
-			if after != nil && after.LastConnectTime.After(before.LastConnectTime.Time) {
-				ctx.Ctx().Logf("lastSync updated: %s -> %s", before.LastConnectTime, after.LastConnectTime)
-				return true
-			}
-			return false
-		})
-		Expect(err).ShouldNot(HaveOccurred(), "Catalog source changed after rescale")
-		By("Catalog source successfully loaded after rescale")
 	})
 
 	// Ensures a catalog served from a custom gRPC image reports READY through the service address.
@@ -299,220 +236,6 @@ var _ = Describe("Starting CatalogSource e2e tests", Label("CatalogSource"), fun
 		Expect(subUpdatedTime.Time).Should(BeTemporally("<", catalogConnState.LastConnectTime.Add(60*time.Second)))
 	})
 
-	It("config map update triggers registry pod rollout", func() {
-
-		mainPackageName := genName("nginx-")
-		dependentPackageName := genName("nginxdep-")
-
-		mainPackageStable := fmt.Sprintf("%s-stable", mainPackageName)
-		dependentPackageStable := fmt.Sprintf("%s-stable", dependentPackageName)
-
-		stableChannel := "stable"
-
-		dependentCRD := newCRD(genName("ins-"))
-		mainCSV := newCSV(mainPackageStable, generatedNamespace.GetName(), "", semver.MustParse("0.1.0"), nil, []apiextensionsv1.CustomResourceDefinition{dependentCRD}, nil)
-		dependentCSV := newCSV(dependentPackageStable, generatedNamespace.GetName(), "", semver.MustParse("0.1.0"), []apiextensionsv1.CustomResourceDefinition{dependentCRD}, nil, nil)
-
-		defer func() {
-			Eventually(func() error {
-				return ctx.Ctx().KubeClient().ApiextensionsInterface().ApiextensionsV1().CustomResourceDefinitions().Delete(context.Background(), dependentCRD.GetName(), metav1.DeleteOptions{})
-			}).Should(Or(Succeed(), WithTransform(k8serror.IsNotFound, BeTrue())))
-			Eventually(func() error {
-				return client.IgnoreNotFound(ctx.Ctx().Client().Delete(context.Background(), &mainCSV))
-			}).Should(Succeed())
-			Eventually(func() error {
-				return client.IgnoreNotFound(ctx.Ctx().Client().Delete(context.Background(), &dependentCSV))
-			}).Should(Succeed())
-		}()
-
-		mainCatalogName := genName("mock-ocs-main-")
-
-		By("Create separate manifests for each CatalogSource")
-		mainManifests := []registry.PackageManifest{
-			{
-				PackageName: mainPackageName,
-				Channels: []registry.PackageChannel{
-					{Name: stableChannel, CurrentCSVName: mainPackageStable},
-				},
-				DefaultChannelName: stableChannel,
-			},
-		}
-
-		dependentManifests := []registry.PackageManifest{
-			{
-				PackageName: dependentPackageName,
-				Channels: []registry.PackageChannel{
-					{Name: stableChannel, CurrentCSVName: dependentPackageStable},
-				},
-				DefaultChannelName: stableChannel,
-			},
-		}
-
-		By("Create the initial catalogsource")
-		createInternalCatalogSource(c, crc, mainCatalogName, generatedNamespace.GetName(), mainManifests, nil, []v1alpha1.ClusterServiceVersion{mainCSV})
-
-		By("Attempt to get the catalog source before creating install plan")
-		fetchedInitialCatalog, err := fetchCatalogSourceOnStatus(crc, mainCatalogName, generatedNamespace.GetName(), catalogSourceRegistryPodSynced())
-		Expect(err).ShouldNot(HaveOccurred())
-
-		By("Get initial configmap")
-		configMap, err := c.KubernetesInterface().CoreV1().ConfigMaps(generatedNamespace.GetName()).Get(context.Background(), fetchedInitialCatalog.Spec.ConfigMap, metav1.GetOptions{})
-		Expect(err).ShouldNot(HaveOccurred())
-
-		By("Check pod created")
-		initialPods, err := c.KubernetesInterface().CoreV1().Pods(generatedNamespace.GetName()).List(context.Background(), metav1.ListOptions{LabelSelector: "olm.configMapResourceVersion=" + configMap.ResourceVersion})
-		Expect(err).ShouldNot(HaveOccurred())
-		Expect(initialPods.Items).To(HaveLen(1))
-
-		By("Update catalog configmap")
-		updateInternalCatalog(GinkgoT(), c, crc, mainCatalogName, generatedNamespace.GetName(), []apiextensionsv1.CustomResourceDefinition{dependentCRD}, []v1alpha1.ClusterServiceVersion{mainCSV, dependentCSV}, append(mainManifests, dependentManifests...))
-
-		fetchedUpdatedCatalog, err := fetchCatalogSourceOnStatus(crc, mainCatalogName, generatedNamespace.GetName(), func(catalog *v1alpha1.CatalogSource) bool {
-			before := fetchedInitialCatalog.Status.ConfigMapResource
-			after := catalog.Status.ConfigMapResource
-			if after != nil && before.LastUpdateTime.Before(&after.LastUpdateTime) &&
-				after.ResourceVersion != before.ResourceVersion {
-				ctx.Ctx().Logf("catalog updated")
-				return true
-			}
-			ctx.Ctx().Logf("waiting for catalog pod to be available")
-			return false
-		})
-		Expect(err).ShouldNot(HaveOccurred())
-
-		var updatedConfigMap *corev1.ConfigMap
-		Eventually(func() (types.UID, error) {
-			var err error
-			By("Get updated configmap")
-			updatedConfigMap, err = c.KubernetesInterface().CoreV1().ConfigMaps(generatedNamespace.GetName()).Get(context.Background(), fetchedInitialCatalog.Spec.ConfigMap, metav1.GetOptions{})
-			if err != nil {
-				return "", err
-			}
-			if len(updatedConfigMap.ObjectMeta.OwnerReferences) == 0 {
-				return "", nil
-			}
-			return updatedConfigMap.ObjectMeta.OwnerReferences[0].UID, nil
-		}).Should(Equal(fetchedUpdatedCatalog.ObjectMeta.UID))
-
-		Expect(configMap.ResourceVersion).ShouldNot(Equal(updatedConfigMap.ResourceVersion))
-		Expect(fetchedInitialCatalog.Status.ConfigMapResource.ResourceVersion).ShouldNot(Equal(fetchedUpdatedCatalog.Status.ConfigMapResource.ResourceVersion))
-		Expect(fetchedUpdatedCatalog.Status.ConfigMapResource.ResourceVersion).Should(Equal(updatedConfigMap.GetResourceVersion()))
-
-		By("Await 1 CatalogSource registry pod matching the updated labels")
-		singlePod := podCount(1)
-		selector := labels.SelectorFromSet(map[string]string{"olm.catalogSource": mainCatalogName, "olm.configMapResourceVersion": updatedConfigMap.GetResourceVersion()})
-		podList, err := awaitPods(GinkgoT(), c, generatedNamespace.GetName(), selector.String(), singlePod)
-		Expect(err).ShouldNot(HaveOccurred())
-		Expect(podList.Items).To(HaveLen(1), "expected pod list not of length 1")
-
-		By("Await 1 CatalogSource registry pod matching the updated labels")
-		selector = labels.SelectorFromSet(map[string]string{"olm.catalogSource": mainCatalogName})
-		podList, err = awaitPods(GinkgoT(), c, generatedNamespace.GetName(), selector.String(), singlePod)
-		Expect(err).ShouldNot(HaveOccurred())
-		Expect(podList.Items).To(HaveLen(1), "expected pod list not of length 1")
-
-		By("Create Subscription")
-		subscriptionName := genName("sub-")
-		createSubscriptionForCatalog(crc, generatedNamespace.GetName(), subscriptionName, fetchedUpdatedCatalog.GetName(), mainPackageName, stableChannel, "", v1alpha1.ApprovalAutomatic)
-
-		subscription, err := fetchSubscription(crc, generatedNamespace.GetName(), subscriptionName, subscriptionStateAtLatestChecker())
-		Expect(err).ShouldNot(HaveOccurred())
-		Expect(subscription).ShouldNot(BeNil())
-		_, err = fetchCSV(crc, generatedNamespace.GetName(), subscription.Status.CurrentCSV, buildCSVConditionChecker(v1alpha1.CSVPhaseSucceeded))
-		Expect(err).ShouldNot(HaveOccurred())
-
-		ipList, err := crc.OperatorsV1alpha1().InstallPlans(generatedNamespace.GetName()).List(context.Background(), metav1.ListOptions{})
-		ipCount := 0
-		for _, ip := range ipList.Items {
-			if ownerutil.IsOwnedBy(&ip, subscription) {
-				ipCount += 1
-			}
-		}
-		Expect(err).ShouldNot(HaveOccurred())
-	})
-
-	It("config map replace triggers registry pod rollout", func() {
-
-		mainPackageName := genName("nginx-")
-		dependentPackageName := genName("nginxdep-")
-
-		mainPackageStable := fmt.Sprintf("%s-stable", mainPackageName)
-
-		dependentPackageStable := fmt.Sprintf("%s-stable", dependentPackageName)
-
-		stableChannel := "stable"
-
-		dependentCRD := newCRD(genName("ins-"))
-		mainCSV := newCSV(mainPackageStable, generatedNamespace.GetName(), "", semver.MustParse("0.1.0"), nil, []apiextensionsv1.CustomResourceDefinition{dependentCRD}, nil)
-		dependentCSV := newCSV(dependentPackageStable, generatedNamespace.GetName(), "", semver.MustParse("0.1.0"), []apiextensionsv1.CustomResourceDefinition{dependentCRD}, nil, nil)
-
-		defer func() {
-			Eventually(func() error {
-				return ctx.Ctx().KubeClient().ApiextensionsInterface().ApiextensionsV1().CustomResourceDefinitions().Delete(context.Background(), dependentCRD.GetName(), metav1.DeleteOptions{})
-			}).Should(Or(Succeed(), WithTransform(k8serror.IsNotFound, BeTrue())))
-			Eventually(func() error {
-				return client.IgnoreNotFound(ctx.Ctx().Client().Delete(context.Background(), &mainCSV))
-			}).Should(Succeed())
-			Eventually(func() error {
-				return client.IgnoreNotFound(ctx.Ctx().Client().Delete(context.Background(), &dependentCSV))
-			}).Should(Succeed())
-		}()
-
-		mainCatalogName := genName("mock-ocs-main-")
-
-		By("Create separate manifests for each CatalogSource")
-		mainManifests := []registry.PackageManifest{
-			{
-				PackageName: mainPackageName,
-				Channels: []registry.PackageChannel{
-					{Name: stableChannel, CurrentCSVName: mainPackageStable},
-				},
-				DefaultChannelName: stableChannel,
-			},
-		}
-
-		dependentManifests := []registry.PackageManifest{
-			{
-				PackageName: dependentPackageName,
-				Channels: []registry.PackageChannel{
-					{Name: stableChannel, CurrentCSVName: dependentPackageStable},
-				},
-				DefaultChannelName: stableChannel,
-			},
-		}
-
-		By("Create the initial catalogsource")
-		_, cleanupSource := createInternalCatalogSource(c, crc, mainCatalogName, generatedNamespace.GetName(), mainManifests, nil, []v1alpha1.ClusterServiceVersion{mainCSV})
-
-		By("Attempt to get the catalog source before creating install plan")
-		fetchedInitialCatalog, err := fetchCatalogSourceOnStatus(crc, mainCatalogName, generatedNamespace.GetName(), catalogSourceRegistryPodSynced())
-		Expect(err).ShouldNot(HaveOccurred())
-		By("Get initial configmap")
-		configMap, err := c.KubernetesInterface().CoreV1().ConfigMaps(generatedNamespace.GetName()).Get(context.Background(), fetchedInitialCatalog.Spec.ConfigMap, metav1.GetOptions{})
-		Expect(err).ShouldNot(HaveOccurred())
-
-		By("Check pod created")
-		initialPods, err := c.KubernetesInterface().CoreV1().Pods(generatedNamespace.GetName()).List(context.Background(), metav1.ListOptions{LabelSelector: "olm.configMapResourceVersion=" + configMap.ResourceVersion})
-		Expect(err).ShouldNot(HaveOccurred())
-		Expect(initialPods.Items).To(HaveLen(1))
-
-		By("delete the first catalog")
-		cleanupSource()
-
-		By("create a catalog with the same name")
-		createInternalCatalogSource(c, crc, mainCatalogName, generatedNamespace.GetName(), append(mainManifests, dependentManifests...), []apiextensionsv1.CustomResourceDefinition{dependentCRD}, []v1alpha1.ClusterServiceVersion{mainCSV, dependentCSV})
-
-		By("Create Subscription")
-		subscriptionName := genName("sub-")
-		createSubscriptionForCatalog(crc, generatedNamespace.GetName(), subscriptionName, mainCatalogName, mainPackageName, stableChannel, "", v1alpha1.ApprovalAutomatic)
-
-		subscription, err := fetchSubscription(crc, generatedNamespace.GetName(), subscriptionName, subscriptionStateAtLatestChecker())
-		Expect(err).ShouldNot(HaveOccurred())
-		Expect(subscription).ToNot(BeNil())
-		_, err = fetchCSV(crc, generatedNamespace.GetName(), subscription.Status.CurrentCSV, buildCSVConditionChecker(v1alpha1.CSVPhaseSucceeded))
-		Expect(err).ShouldNot(HaveOccurred())
-	})
-
 	It("gRPC address catalog source", func() {
 
 		By("Create an internal (configmap) CatalogSource with stable and dependency csv")
@@ -669,78 +392,6 @@ var _ = Describe("Starting CatalogSource e2e tests", Label("CatalogSource"), fun
 		By("Wait for the replacement CSV to be installed")
 		_, err = fetchCSV(crc, generatedNamespace.GetName(), replacementCSV.GetName(), csvSucceededChecker)
 		Expect(err).ShouldNot(HaveOccurred())
-	})
-
-	It("delete internal registry pod triggers recreation", func() {
-
-		By("Create internal CatalogSource containing csv in package")
-		By("Wait for a registry pod to be created")
-		By("Delete the registry pod")
-		By("Wait for a new registry pod to be created")
-
-		By("Create internal CatalogSource containing csv in package")
-		packageName := genName("nginx-")
-		packageStable := fmt.Sprintf("%s-stable", packageName)
-		stableChannel := "stable"
-		sourceName := genName("catalog-")
-		crd := newCRD(genName("ins-"))
-		csv := newCSV(packageStable, generatedNamespace.GetName(), "", semver.MustParse("0.1.0"), []apiextensionsv1.CustomResourceDefinition{crd}, nil, nil)
-		manifests := []registry.PackageManifest{
-			{
-				PackageName: packageName,
-				Channels: []registry.PackageChannel{
-					{Name: stableChannel, CurrentCSVName: packageStable},
-				},
-				DefaultChannelName: stableChannel,
-			},
-		}
-
-		defer func() {
-			Eventually(func() error {
-				return ctx.Ctx().KubeClient().ApiextensionsInterface().ApiextensionsV1().CustomResourceDefinitions().Delete(context.Background(), crd.GetName(), metav1.DeleteOptions{})
-			}).Should(Or(Succeed(), WithTransform(k8serror.IsNotFound, BeTrue())))
-			Eventually(func() error {
-				return client.IgnoreNotFound(ctx.Ctx().Client().Delete(context.Background(), &csv))
-			}).Should(Succeed())
-		}()
-
-		_, cleanupSource := createInternalCatalogSource(c, crc, sourceName, generatedNamespace.GetName(), manifests, []apiextensionsv1.CustomResourceDefinition{crd}, []v1alpha1.ClusterServiceVersion{csv})
-		defer cleanupSource()
-
-		By("Wait for a new registry pod to be created")
-		selector := labels.SelectorFromSet(map[string]string{"olm.catalogSource": sourceName})
-		singlePod := podCount(1)
-		registryPods, err := awaitPods(GinkgoT(), c, generatedNamespace.GetName(), selector.String(), singlePod)
-		Expect(err).ShouldNot(HaveOccurred(), "error awaiting registry pod")
-		Expect(registryPods).ToNot(BeNil(), "nil registry pods")
-		Expect(registryPods.Items).To(HaveLen(1), "unexpected number of registry pods found")
-
-		By("Store the UID for later comparison")
-		uid := registryPods.Items[0].GetUID()
-
-		By("Delete the registry pod")
-		Eventually(func() error {
-			backgroundDeletion := metav1.DeletePropagationBackground
-			return c.KubernetesInterface().CoreV1().Pods(generatedNamespace.GetName()).DeleteCollection(context.Background(), metav1.DeleteOptions{PropagationPolicy: &backgroundDeletion}, metav1.ListOptions{LabelSelector: selector.String()})
-		}).Should(Succeed())
-
-		By("Wait for a new registry pod to be created")
-		notUID := func(pods *corev1.PodList) bool {
-			uids := make([]string, 0)
-			for _, pod := range pods.Items {
-				uids = append(uids, string(pod.GetUID()))
-				if pod.GetUID() == uid {
-					ctx.Ctx().Logf("waiting for %v not to contain %s", uids, uid)
-					return false
-				}
-			}
-			ctx.Ctx().Logf("waiting for %v to not be empty and not contain %s", uids, uid)
-			return len(pods.Items) > 0
-		}
-		registryPods, err = awaitPods(GinkgoT(), c, generatedNamespace.GetName(), selector.String(), unionPodsCheck(singlePod, notUID))
-		Expect(err).ShouldNot(HaveOccurred(), "error waiting for replacement registry pod")
-		Expect(registryPods).ToNot(BeNil(), "nil replacement registry pods")
-		Expect(registryPods.Items).To(HaveLen(1), "unexpected number of replacement registry pods found")
 	})
 
 	It("delete gRPC registry pod triggers recreation", func() {
@@ -1931,8 +1582,10 @@ var _ = Describe("Starting CatalogSource e2e tests", Label("CatalogSource"), fun
 		roleBindingUID := roleBindingList.Items[0].UID
 
 		By("Delete catalog source")
-		err = crc.OperatorsV1alpha1().CatalogSources(catalogSource.GetNamespace()).Delete(context.Background(), catalogSource.GetName(), metav1.DeleteOptions{})
-		Expect(err).ShouldNot(HaveOccurred())
+		// Undeploy the whole MagicCatalog (CatalogSource, Service, opm serve
+		// pod, ConfigMap): the pod is test-managed, so deleting only the
+		// CatalogSource would leave it running.
+		undeployMagicCatalog(catalogSource.GetNamespace(), catalogSourceName)
 
 		By("Wait for catalog source to be removed")
 		Eventually(func(g Gomega) {
