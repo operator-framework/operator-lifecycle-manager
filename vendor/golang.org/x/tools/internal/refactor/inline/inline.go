@@ -675,14 +675,8 @@ func (st *state) inlineCall() (*inlineCallResult, error) {
 
 		// Flatten the list of syntactic types.
 		var types []ast.Expr
-		for _, field := range calleeDecl.Type.Params.List {
-			if field.Names == nil {
-				types = append(types, field.Type)
-			} else {
-				for range field.Names {
-					types = append(types, field.Type)
-				}
-			}
+		for _, field := range astutil.Fields(calleeDecl.Type.Params) {
+			types = append(types, field.Type)
 		}
 
 		for i := 0; i < sig.Params().Len(); i++ {
@@ -872,6 +866,18 @@ func (st *state) inlineCall() (*inlineCallResult, error) {
 					nargs = nspread
 				}
 
+				// Make any inferred composite literals {...} explicit,
+				// as blank identifiers supply no type.
+				j := 0
+				for i, arg := range args {
+					if arg != nil {
+						if isInferredCompLit(arg.expr) {
+							remainingArgs[j] = explicitType(params[i].fieldType, isPointer(params[i].obj.Type()), arg.expr)
+						}
+						j++
+					}
+				}
+
 				res.new = &ast.AssignStmt{
 					Lhs: blanks[ast.Expr](nargs),
 					Tok: token.ASSIGN,
@@ -922,7 +928,7 @@ func (st *state) inlineCall() (*inlineCallResult, error) {
 		len(calleeDecl.Body.List[0].(*ast.ReturnStmt).Results) > 0 { // not a bare return
 		results := calleeDecl.Body.List[0].(*ast.ReturnStmt).Results
 
-		curParent := cursorutil.UnparenEnclosing(caller.Call).Parent()
+		curParent := caller.Call.UnparenEnclosing().Parent()
 		parent := curParent.Node()
 
 		// statement context
@@ -955,6 +961,26 @@ func (st *state) inlineCall() (*inlineCallResult, error) {
 				// callee body is not suitable as a standalone statement
 				// (f() or <-ch), explicitly discard the results:
 				// Reduces to: _, _ = exprs
+
+				// Make any inferred composite literals {...} explicit,
+				// as blank identifiers supply no type.
+				if len(results) == callee.NumResults {
+					var (
+						fieldIdx int // index in func return fields
+						nameIdx  int // index in func return fields' names
+					)
+					for i, expr := range results {
+						field := calleeDecl.Type.Results.List[fieldIdx]
+						if isInferredCompLit(expr) {
+							isPtr := callee.Returns[0][i]&pointerResult != 0
+							results[i] = explicitType(field.Type, isPtr, expr)
+						}
+						if nameIdx++; nameIdx >= len(field.Names) {
+							fieldIdx++
+							nameIdx = 0
+						}
+					}
+				}
 				discard := &ast.AssignStmt{
 					Lhs: blanks[ast.Expr](callee.NumResults),
 					Tok: token.ASSIGN,
@@ -980,11 +1006,34 @@ func (st *state) inlineCall() (*inlineCallResult, error) {
 
 		// Assignment context.
 		//
-		// If there is no binding decl, or if the binding decl declares no names,
-		// an assignment a, b := f() can be reduced to a, b := x, y.
+		// Reduces:
+		// a, b := f() => a, b := x, y (no named bindings)
+		// _, _ = f() => { var (bindings); _, _ = x, y } (blank assignment)
+		canReduceAssign := func(stmt *ast.AssignStmt) bool {
+			if !needBindingDecl {
+				return true // no binding decl needed
+			}
+			if bindingDecl == nil {
+				return false // binding decl needed, but couldn't be built
+			}
+			if len(bindingDecl.names) == 0 {
+				return true // binding decl introduces no names
+			}
+			// Multiple RHS expressions risk shadowing (e.g. _, _ = f(x), len(n))
+			// or reordering evaluation (e.g. _, _ = first(), f(second())).
+			if len(stmt.Rhs) != 1 {
+				return false
+			}
+			// Blank LHS declares no variables (so keeping braces is safe)
+			// and has no LHS expressions to shadow or reorder.
+			return forall(stmt.Lhs, func(_ int, e ast.Expr) bool {
+				id, ok := e.(*ast.Ident)
+				return ok && id.Name == "_"
+			})
+		}
 		if stmt, ok := parent.(*ast.AssignStmt); ok &&
 			curParent.ParentEdgeKind() == edge.BlockStmt_List &&
-			(!needBindingDecl || (bindingDecl != nil && len(bindingDecl.names) == 0)) {
+			canReduceAssign(stmt) {
 
 			// Reduces to: { var (bindings); lhs... := rhs... }
 			if newStmts, ok := st.assignStmts(stmt, results, istate.importName); ok {
@@ -1003,7 +1052,8 @@ func (st *state) inlineCall() (*inlineCallResult, error) {
 				// assignStmts does not introduce new bindings, and replacing an
 				// assignment only works if the replacement occurs in the same scope.
 				// Therefore, we must ensure that braces are elided.
-				res.elideBraces = true
+				// Named bindings may keep braces; post-processing decides.
+				res.elideBraces = bindingDecl == nil || len(bindingDecl.names) == 0
 				res.old = curParent
 				res.new = block
 				return res, nil
@@ -1019,14 +1069,17 @@ func (st *state) inlineCall() (*inlineCallResult, error) {
 			if callee.NumResults == 1 {
 				logf("strategy: reduce expr-context call to { return expr }")
 				// (includes some simple tail-calls)
+				expr := results[0]
 
 				// Make implicit return conversion explicit.
 				if anyNonTrivialReturns {
-					results[0] = convert(calleeDecl.Type.Results.List[0].Type, results[0])
+					// The body is a single return statement (see above).
+					isPtr := callee.Returns[0][0]&pointerResult != 0
+					expr = explicitType(calleeDecl.Type.Results.List[0].Type, isPtr, expr)
 				}
 
 				res.old = caller.Call
-				res.new = results[0]
+				res.new = expr
 				return res, nil
 
 			} else if !anyNonTrivialReturns {
@@ -1097,7 +1150,7 @@ func (st *state) inlineCall() (*inlineCallResult, error) {
 	//
 	// The body may use defer, arbitrary control flow, and
 	// multiple returns.
-	curParent := cursorutil.UnparenEnclosing(caller.Call).Parent()
+	curParent := caller.Call.UnparenEnclosing().Parent()
 	if ret, ok := curParent.Node().(*ast.ReturnStmt); ok &&
 		len(ret.Results) == 1 &&
 		tailCallSafeReturn(caller, calleeSymbol, callee) &&
@@ -1231,6 +1284,13 @@ func (st *state) inlineCall() (*inlineCallResult, error) {
 	// binding decl contains syntax from the caller and we must not mutate the
 	// caller. (This was a prior bug.)
 	clearPositions(funcLit)
+
+	// A function literal cannot have type parameters.
+	// By now, all references to the callee's type parameters
+	// have been replaced by the type arguments (see
+	// substituteTypeParams), so the list is no longer needed.
+	// (See go.dev/issue/83683.)
+	funcLit.Type.TypeParams = nil
 
 	// Literalization can still make use of a binding
 	// decl as it gives a more natural reading order:
@@ -1579,16 +1639,8 @@ func syncParamFieldTypes(calleeDecl *ast.FuncDecl, params []*parameter) {
 	if calleeDecl.Recv != nil && len(calleeDecl.Recv.List) > 0 {
 		setFieldType(calleeDecl.Recv.List[0].Type)
 	}
-	if calleeDecl.Type.Params != nil {
-		for _, field := range calleeDecl.Type.Params.List {
-			if field.Names == nil {
-				setFieldType(field.Type)
-			} else {
-				for range field.Names {
-					setFieldType(field.Type)
-				}
-			}
-		}
+	for _, field := range astutil.Fields(calleeDecl.Type.Params) {
+		setFieldType(field.Type)
 	}
 	assert(i == len(params), "mismatched parameter count")
 }
@@ -1879,9 +1931,7 @@ next:
 					(ref.Assignable && ref.IfaceAssignment && !param.info.IsInterface) ||
 					(!ref.Assignable && !trivialConversion(arg.constant, arg.typ, param.obj.Type()))
 
-				if needType &&
-					!types.Identical(types.Default(arg.typ), param.obj.Type()) {
-
+				if needType && !types.Identical(types.Default(arg.typ), param.obj.Type()) {
 					// If arg.expr is already an interface call, strip it.
 					if call, ok := argExpr.(*ast.CallExpr); ok && len(call.Args) == 1 {
 						if typ, ok := isConversion(caller.Info, call); ok && isNonTypeParamInterface(typ) {
@@ -1892,6 +1942,24 @@ next:
 					argExpr = convert(param.fieldType, argExpr)
 					logf("param %q (offset %d): adding explicit %s -> %s conversion around argument",
 						param.info.Name, ref.Offset, arg.typ, param.obj.Type())
+
+				} else if isInferredCompLit(arg.expr) {
+					// The argument is a go1.28 composite literal {...}
+					// whose type is inferred from the parameter.
+					// It cannot be moved to an arbitrary context,
+					// but its type is that of the parameter so the identity
+					// check used for other arguments would not detect the
+					// need for an explicit type.
+					//
+					// Unless the reference assigns it to a known
+					// non-interface type, we must make its type
+					// explicit, preferably as T{...} rather than T({...}).
+					if !ref.Assignable || ref.IfaceAssignment || ref.AffectsInference {
+						argExpr = explicitType(param.fieldType, isPointer(param.obj.Type()), argExpr)
+						logf("param %q (offset %d): adding explicit type %s to composite literal argument",
+							param.info.Name, ref.Offset, param.obj.Type())
+					}
+
 				}
 				replace(ref.Offset, internalastutil.CloneNode(argExpr), arg.variadic)
 			}
@@ -2388,7 +2456,11 @@ func createBindingDecl(logf logger, caller *Caller, args []*argument, params []*
 	for i, arg := range args {
 		if arg != nil {
 			values = append(values, arg.expr)
-			sameType = append(sameType, types.Identical(types.Default(arg.typ), params[i].obj.Type()))
+			// An untyped constant needs an explicit type unless
+			// its default type matches the parameter (see above).
+			// An inferred composite literal {...} always needs one,
+			// even though its recorded type is the parameter type.
+			sameType = append(sameType, !isInferredCompLit(arg.expr) && types.Identical(types.Default(arg.typ), params[i].obj.Type()))
 		}
 	}
 	for _, field := range calleeDecl.Type.Params.List {
@@ -3021,7 +3093,7 @@ func unlabel(stmt ast.Stmt) ast.Stmt {
 // appears in a restricted context (such as "if f(); cond {") where it
 // cannot be replaced by an arbitrary statement. (See "statement theory".)
 func callStmt(curCall inspector.Cursor, unrestricted bool) inspector.Cursor {
-	curStmt := cursorutil.UnparenEnclosing(curCall).Parent()
+	curStmt := curCall.UnparenEnclosing().Parent()
 	if !is[*ast.ExprStmt](curStmt.Node()) {
 		return inspector.Cursor{}
 	}
@@ -3454,7 +3526,7 @@ func (st *state) assignStmts(callerStmt *ast.AssignStmt, returnOperands []ast.Ex
 	const includeComplitIdents = true
 
 	for i, expr := range callerStmt.Rhs {
-		if expr == caller.call {
+		if ast.Unparen(expr) == caller.call {
 			assert(callIdx == -1, "malformed (duplicative) AST")
 			callIdx = i
 			for j, returnOperand := range returnOperands {
@@ -3667,14 +3739,7 @@ func (st *state) assignStmts(callerStmt *ast.AssignStmt, returnOperands []ast.Ex
 			if texpr == nil {
 				return nil, false
 			}
-			if _, ok := texpr.(*ast.StarExpr); ok {
-				// TODO(rfindley): is this necessary? Doesn't the formatter add these parens?
-				texpr = &ast.ParenExpr{X: texpr} // *T -> (*T)   so that (*T)(x) is valid
-			}
-			rhs[i] = &ast.CallExpr{
-				Fun:  texpr,
-				Args: []ast.Expr{expr},
-			}
+			rhs[i] = explicitType(texpr, isPointer(typ), expr)
 		}
 	}
 	logf("substrategy: convert assignment")

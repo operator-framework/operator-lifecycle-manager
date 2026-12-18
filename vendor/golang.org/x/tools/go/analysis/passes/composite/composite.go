@@ -2,11 +2,10 @@
 // Use of this source code is governed by a BSD-style
 // license that can be found in the LICENSE file.
 
-// Package composite defines an Analyzer that checks for unkeyed
-// composite literals.
 package composite
 
 import (
+	_ "embed"
 	"fmt"
 	"go/ast"
 	"go/types"
@@ -16,28 +15,16 @@ import (
 	"golang.org/x/tools/go/analysis"
 	"golang.org/x/tools/go/analysis/passes/inspect"
 	"golang.org/x/tools/go/ast/inspector"
+	"golang.org/x/tools/internal/analysis/analyzerutil"
 	"golang.org/x/tools/internal/typeparams"
 )
 
-const Doc = `check for unkeyed composite literals
-
-This analyzer reports a diagnostic for composite literals of struct
-types imported from another package that do not use the field-keyed
-syntax. Such literals are fragile because the addition of a new field
-(even if unexported) to the struct will cause compilation to fail.
-
-As an example,
-
-	err = &net.DNSConfigError{err}
-
-should be replaced by:
-
-	err = &net.DNSConfigError{Err: err}
-`
+//go:embed doc.go
+var doc string
 
 var Analyzer = &analysis.Analyzer{
 	Name:             "composites",
-	Doc:              Doc,
+	Doc:              analyzerutil.MustExtractDoc(doc, "composite"),
 	URL:              "https://pkg.go.dev/golang.org/x/tools/go/analysis/passes/composite",
 	Requires:         []*analysis.Analyzer{inspect.Analyzer},
 	RunDespiteErrors: true,
@@ -68,11 +55,11 @@ func run(pass *analysis.Pass) (any, error) {
 		if typ == nil {
 			continue // no type info
 		}
-		terms, err := typeparams.NormalTerms(typ)
-		if err != nil || len(terms) == 0 {
-			continue // invalid or empty type
+		ts := typeparams.TypeSetOf(typ)
+		if ts.Len() == 0 {
+			continue // unrestricted, empty, or invalid type set
 		}
-		t := terms[0].Type()
+		t := ts.Term(0).Type()
 		strct, ok := typeparams.Deref(t).Underlying().(*types.Struct)
 		if !ok {
 			continue // not a struct literal
