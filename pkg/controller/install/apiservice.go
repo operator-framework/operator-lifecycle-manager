@@ -86,8 +86,11 @@ func (i *StrategyDeploymentInstaller) createOrUpdateAPIService(caPEM []byte, des
 		Port:      &containerPort,
 	}
 
-	// create a fresh CA bundle
-	apiService.Spec.CABundle = caPEM
+	// Append the CA to the bundle so that pods serving certificates signed by
+	// either the previous or the current CA remain trusted while the rollout
+	// that serves the rotated CA is in flight. The bundle is collapsed back
+	// to the current CA alone once that rollout has completed.
+	apiService.Spec.CABundle = appendCAPEM(apiService.Spec.CABundle, caPEM)
 
 	// attempt a update or create
 	if exists {

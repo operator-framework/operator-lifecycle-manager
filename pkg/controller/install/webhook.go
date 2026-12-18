@@ -105,9 +105,16 @@ func (i *StrategyDeploymentInstaller) createOrUpdateMutatingWebhook(ogNamespacel
 	}
 	for _, webhook := range existingWebhooks.Items {
 		webhook = *webhook.DeepCopy()
+		// Append the CA to the bundle so that pods serving certificates signed
+		// by either the previous or the current CA remain trusted while the
+		// rollout that serves the rotated CA is in flight.
+		bundle := caPEM
+		if len(webhook.Webhooks) > 0 {
+			bundle = appendCAPEM(webhook.Webhooks[0].ClientConfig.CABundle, caPEM)
+		}
 		// Update the list of webhooks
 		webhook.Webhooks = []admissionregistrationv1.MutatingWebhook{
-			desc.GetMutatingWebhook(i.owner.GetNamespace(), ogNamespacelabelSelector, caPEM),
+			desc.GetMutatingWebhook(i.owner.GetNamespace(), ogNamespacelabelSelector, bundle),
 		}
 		addWebhookLabels(&webhook, desc)
 
@@ -154,9 +161,16 @@ func (i *StrategyDeploymentInstaller) createOrUpdateValidatingWebhook(ogNamespac
 	}
 	for _, webhook := range existingWebhooks.Items {
 		webhook = *webhook.DeepCopy()
+		// Append the CA to the bundle so that pods serving certificates signed
+		// by either the previous or the current CA remain trusted while the
+		// rollout that serves the rotated CA is in flight.
+		bundle := caPEM
+		if len(webhook.Webhooks) > 0 {
+			bundle = appendCAPEM(webhook.Webhooks[0].ClientConfig.CABundle, caPEM)
+		}
 		// Update the list of webhooks
 		webhook.Webhooks = []admissionregistrationv1.ValidatingWebhook{
-			desc.GetValidatingWebhook(i.owner.GetNamespace(), ogNamespacelabelSelector, caPEM),
+			desc.GetValidatingWebhook(i.owner.GetNamespace(), ogNamespacelabelSelector, bundle),
 		}
 		addWebhookLabels(&webhook, desc)
 
@@ -244,6 +258,14 @@ func (i *StrategyDeploymentInstaller) createOrUpdateConversionWebhook(caPEM []by
 				conversionWebhookPath = *desc.WebhookPath
 			}
 
+			// Append the CA to the bundle so that pods serving certificates signed
+			// by either the previous or the current CA remain trusted while the
+			// rollout that serves the rotated CA is in flight.
+			var existingBundle []byte
+			if crd.Spec.Conversion != nil && crd.Spec.Conversion.Webhook != nil && crd.Spec.Conversion.Webhook.ClientConfig != nil {
+				existingBundle = crd.Spec.Conversion.Webhook.ClientConfig.CABundle
+			}
+
 			// Override Name, Namespace, and CABundle
 			crd.Spec.Conversion = &apiextensionsv1.CustomResourceConversion{
 				Strategy: "Webhook",
@@ -255,7 +277,7 @@ func (i *StrategyDeploymentInstaller) createOrUpdateConversionWebhook(caPEM []by
 							Path:      &conversionWebhookPath,
 							Port:      &desc.ContainerPort,
 						},
-						CABundle: caPEM,
+						CABundle: appendCAPEM(existingBundle, caPEM),
 					},
 					ConversionReviewVersions: desc.AdmissionReviewVersions,
 				},

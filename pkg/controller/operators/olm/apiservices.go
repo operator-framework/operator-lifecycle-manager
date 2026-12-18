@@ -122,8 +122,16 @@ func (a *Operator) checkAPIServiceResources(csv *v1alpha1.ClusterServiceVersion,
 			continue
 		}
 
-		// Check if CA hash matches expected
-		caHash := hashFunc(caBundle)
+		// Check if CA hash matches expected. The bundle may temporarily
+		// contain the CAs of previous rotations; only the current (last) CA
+		// is expected to match.
+		currentCA, err := install.CurrentCAPEM(caBundle)
+		if err != nil {
+			logger.Warnf("could not parse APIService CA bundle")
+			errs = append(errs, err)
+			continue
+		}
+		caHash := hashFunc(currentCA)
 		if hash, ok := secret.GetAnnotations()[install.OLMCAHashAnnotationKey]; !ok || hash != caHash {
 			logger.WithField("secret", secretName).Warnf("secret CA cert hash does not match expected")
 			errs = append(errs, fmt.Errorf("secret %s CA cert hash does not match expected", secretName))
@@ -382,7 +390,9 @@ func (a *Operator) getAPIServiceCABundle(csv *v1alpha1.ClusterServiceVersion, de
 	}
 
 	if len(apiService.Spec.CABundle) > 0 {
-		return apiService.Spec.CABundle, nil
+		// The bundle may temporarily contain the CAs of previous rotations;
+		// the current CA is the last one.
+		return install.CurrentCAPEM(apiService.Spec.CABundle)
 	}
 
 	return nil, fmt.Errorf("unable to find CA")
@@ -402,7 +412,9 @@ func (a *Operator) getWebhookCABundle(csv *v1alpha1.ClusterServiceVersion, desc 
 		}
 
 		if len(existingWebhooks.Items) > 0 {
-			return existingWebhooks.Items[0].Webhooks[0].ClientConfig.CABundle, nil
+			// The bundle may temporarily contain the CAs of previous
+			// rotations; the current CA is the last one.
+			return install.CurrentCAPEM(existingWebhooks.Items[0].Webhooks[0].ClientConfig.CABundle)
 		}
 	case v1alpha1.ValidatingAdmissionWebhook:
 		existingWebhooks, err := a.opClient.KubernetesInterface().AdmissionregistrationV1().ValidatingWebhookConfigurations().List(context.TODO(), metav1.ListOptions{LabelSelector: webhookSelector})
@@ -411,7 +423,9 @@ func (a *Operator) getWebhookCABundle(csv *v1alpha1.ClusterServiceVersion, desc 
 		}
 
 		if len(existingWebhooks.Items) > 0 {
-			return existingWebhooks.Items[0].Webhooks[0].ClientConfig.CABundle, nil
+			// The bundle may temporarily contain the CAs of previous
+			// rotations; the current CA is the last one.
+			return install.CurrentCAPEM(existingWebhooks.Items[0].Webhooks[0].ClientConfig.CABundle)
 		}
 	case v1alpha1.ConversionWebhook:
 		for _, conversionCRD := range desc.ConversionCRDs {
@@ -424,11 +438,152 @@ func (a *Operator) getWebhookCABundle(csv *v1alpha1.ClusterServiceVersion, desc 
 				continue
 			}
 
-			return crd.Spec.Conversion.Webhook.ClientConfig.CABundle, nil
+			return install.CurrentCAPEM(crd.Spec.Conversion.Webhook.ClientConfig.CABundle)
 		}
 	}
 
 	return nil, fmt.Errorf("unable to find CA")
+}
+
+// finalizeCABundles completes any in-flight phased CA rotations for the CSV's
+// cert resources. When OLM rotates a CA it appends the new CA to the CABundle
+// so that pods serving certificates signed by either CA remain trusted while
+// the deployment rolls out onto the rotated key material. Once that rollout
+// has completed, the previously trusted CAs are dropped so that only the
+// current CA remains trusted.
+func (a *Operator) finalizeCABundles(csv *v1alpha1.ClusterServiceVersion) error {
+	for _, desc := range csv.GetOwnedAPIServiceDescriptions() {
+		apiService, err := a.lister.APIRegistrationV1().APIServiceLister().Get(desc.GetName())
+		if err != nil {
+			if apierrors.IsNotFound(err) {
+				continue
+			}
+			return err
+		}
+		if !install.HasMultipleCAPEMs(apiService.Spec.CABundle) {
+			continue
+		}
+		apiService = apiService.DeepCopy()
+		if err := a.collapseCABundle(csv, desc.DeploymentName, apiService.Spec.CABundle, func(current []byte) error {
+			apiService.Spec.CABundle = current
+			_, err := a.opClient.UpdateAPIService(apiService)
+			return err
+		}); err != nil {
+			return err
+		}
+	}
+
+	for i := range csv.Spec.WebhookDefinitions {
+		if err := a.finalizeWebhookCABundles(csv, &csv.Spec.WebhookDefinitions[i]); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// finalizeWebhookCABundles collapses the CABundles of the webhook
+// configurations and conversion CRDs generated for the webhook description
+// once the deployment serving the rotated certificate has finished rolling
+// out.
+func (a *Operator) finalizeWebhookCABundles(csv *v1alpha1.ClusterServiceVersion, desc *v1alpha1.WebhookDescription) error {
+	webhookLabels := ownerutil.OwnerLabel(csv, v1alpha1.ClusterServiceVersionKind)
+	webhookLabels[install.WebhookDescKey] = desc.GenerateName
+	webhookSelector := labels.SelectorFromSet(webhookLabels).String()
+
+	switch desc.Type {
+	case v1alpha1.MutatingAdmissionWebhook:
+		existingWebhooks, err := a.opClient.KubernetesInterface().AdmissionregistrationV1().MutatingWebhookConfigurations().List(context.TODO(), metav1.ListOptions{LabelSelector: webhookSelector})
+		if err != nil {
+			return fmt.Errorf("could not retrieve generated MutatingWebhookConfiguration: %v", err)
+		}
+		for i := range existingWebhooks.Items {
+			webhook := existingWebhooks.Items[i].DeepCopy()
+			if len(webhook.Webhooks) == 0 || !install.HasMultipleCAPEMs(webhook.Webhooks[0].ClientConfig.CABundle) {
+				continue
+			}
+			if err := a.collapseCABundle(csv, desc.DeploymentName, webhook.Webhooks[0].ClientConfig.CABundle, func(current []byte) error {
+				webhook.Webhooks[0].ClientConfig.CABundle = current
+				_, err := a.opClient.KubernetesInterface().AdmissionregistrationV1().MutatingWebhookConfigurations().Update(context.TODO(), webhook, metav1.UpdateOptions{})
+				return err
+			}); err != nil {
+				return err
+			}
+		}
+	case v1alpha1.ValidatingAdmissionWebhook:
+		existingWebhooks, err := a.opClient.KubernetesInterface().AdmissionregistrationV1().ValidatingWebhookConfigurations().List(context.TODO(), metav1.ListOptions{LabelSelector: webhookSelector})
+		if err != nil {
+			return fmt.Errorf("could not retrieve generated ValidatingWebhookConfiguration: %v", err)
+		}
+		for i := range existingWebhooks.Items {
+			webhook := existingWebhooks.Items[i].DeepCopy()
+			if len(webhook.Webhooks) == 0 || !install.HasMultipleCAPEMs(webhook.Webhooks[0].ClientConfig.CABundle) {
+				continue
+			}
+			if err := a.collapseCABundle(csv, desc.DeploymentName, webhook.Webhooks[0].ClientConfig.CABundle, func(current []byte) error {
+				webhook.Webhooks[0].ClientConfig.CABundle = current
+				_, err := a.opClient.KubernetesInterface().AdmissionregistrationV1().ValidatingWebhookConfigurations().Update(context.TODO(), webhook, metav1.UpdateOptions{})
+				return err
+			}); err != nil {
+				return err
+			}
+		}
+	case v1alpha1.ConversionWebhook:
+		for _, conversionCRD := range desc.ConversionCRDs {
+			crd, err := a.opClient.ApiextensionsInterface().ApiextensionsV1().CustomResourceDefinitions().Get(context.TODO(), conversionCRD, metav1.GetOptions{})
+			if err != nil {
+				if apierrors.IsNotFound(err) {
+					continue
+				}
+				return err
+			}
+			if crd.Spec.Conversion == nil || crd.Spec.Conversion.Webhook == nil || crd.Spec.Conversion.Webhook.ClientConfig == nil {
+				continue
+			}
+			if !install.HasMultipleCAPEMs(crd.Spec.Conversion.Webhook.ClientConfig.CABundle) {
+				continue
+			}
+			if err := a.collapseCABundle(csv, desc.DeploymentName, crd.Spec.Conversion.Webhook.ClientConfig.CABundle, func(current []byte) error {
+				crd.Spec.Conversion.Webhook.ClientConfig.CABundle = current
+				_, err := a.opClient.ApiextensionsInterface().ApiextensionsV1().CustomResourceDefinitions().Update(context.TODO(), crd, metav1.UpdateOptions{})
+				return err
+			}); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
+}
+
+// collapseCABundle drops all but the current (last) CA from the bundle once
+// the deployment serving the rotated certificate has finished rolling out.
+func (a *Operator) collapseCABundle(csv *v1alpha1.ClusterServiceVersion, deploymentName string, bundle []byte, collapse func(current []byte) error) error {
+	current, err := install.CurrentCAPEM(bundle)
+	if err != nil {
+		return err
+	}
+	deployment, err := a.lister.AppsV1().DeploymentLister().Deployments(csv.GetNamespace()).Get(deploymentName)
+	if err != nil {
+		if apierrors.IsNotFound(err) {
+			return nil
+		}
+		return err
+	}
+	// Only collapse once the deployment is serving the current CA. The
+	// informer cache may still show the revision from before the rotation
+	// that appended the current CA, with the steady status of a previously
+	// completed rollout; collapsing then would drop a CA that the pods of
+	// the in-flight rollout still serve.
+	if hash, ok := deployment.Spec.Template.GetAnnotations()[install.OLMCAHashAnnotationKey]; !ok || hash != certs.PEMSHA256(current) {
+		return nil
+	}
+	// Keep trusting the previous CAs until the rollout that serves the
+	// current CA has completed. A stalled rollout also keeps them trusted:
+	// the deployment's status keeps the CSV unhealthy and the collapse is
+	// retried on later syncs.
+	if _, done, err := install.DeploymentStatus(deployment); err != nil || !done {
+		return nil
+	}
+	return collapse(current)
 }
 
 // updateDeploymentSpecsWithAPIServiceData transforms an install strategy to include information about apiservices
