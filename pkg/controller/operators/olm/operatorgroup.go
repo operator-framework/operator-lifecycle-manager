@@ -3,6 +3,7 @@ package olm
 import (
 	"context"
 	"crypto/sha256"
+	stderrors "errors"
 	"fmt"
 	"math/big"
 	"reflect"
@@ -733,6 +734,9 @@ func (a *Operator) ensureCSVsInNamespaces(csv *v1alpha1.ClusterServiceVersion, o
 			var targetCSV *v1alpha1.ClusterServiceVersion
 			if targetCSV, err = a.copyToNamespace(&copyPrototype, csv.GetNamespace(), ns.GetName(), specHash, statusHash); err != nil {
 				logger.WithError(err).Debug("error copying to target")
+				if stderrors.Is(err, errLiveCopyReplaced) {
+					return err
+				}
 				continue
 			}
 			targetCSVs[ns.GetName()] = targetCSV
@@ -824,6 +828,25 @@ func copyableCSVHash(original *v1alpha1.ClusterServiceVersion) (string, string, 
 	return specHash, statusHash, nil
 }
 
+func copiedCSVMetadata(csv *v1alpha1.ClusterServiceVersion) *v1alpha1.ClusterServiceVersion {
+	return &v1alpha1.ClusterServiceVersion{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      csv.GetName(),
+			Namespace: csv.GetNamespace(),
+			UID:       csv.GetUID(),
+		},
+	}
+}
+
+var errLiveCopyReplaced = stderrors.New("live copied CSV does not match the cached copied CSV")
+
+func copiedCSVOwnershipMatches(live, existing *v1alpha1.ClusterServiceVersion, sourceNamespace string) bool {
+	return v1alpha1.IsCopied(live) &&
+		live.GetLabels()[v1alpha1.CopiedLabelKey] == sourceNamespace &&
+		live.GetAnnotations()[operatorsv1.OperatorGroupNamespaceAnnotationKey] == sourceNamespace &&
+		live.GetAnnotations()[operatorsv1.OperatorGroupAnnotationKey] == existing.GetAnnotations()[operatorsv1.OperatorGroupAnnotationKey]
+}
+
 // If returned error is not nil, the returned ClusterServiceVersion
 // has only the Name, Namespace, and UID fields set.
 func (a *Operator) copyToNamespace(prototype *v1alpha1.ClusterServiceVersion, nsFrom, nsTo, specHash, statusHash string) (*v1alpha1.ClusterServiceVersion, error) {
@@ -863,6 +886,38 @@ func (a *Operator) copyToNamespace(prototype *v1alpha1.ClusterServiceVersion, ns
 	existingSpecHash := existing.Annotations[copyCSVSpecHash]
 	existingStatusHash := existing.Annotations[copyCSVStatusHash]
 
+	if existingSpecHash != specHash || existingStatusHash != statusHash {
+		a.logger.WithFields(logrus.Fields{
+			"namespace":          nsTo,
+			"name":               prototype.GetName(),
+			"existingSpecHash":   existingSpecHash,
+			"specHash":           specHash,
+			"existingStatusHash": existingStatusHash,
+			"statusHash":         statusHash,
+		}).Debug("copied CSV hash mismatch")
+
+		live, err := a.client.OperatorsV1alpha1().ClusterServiceVersions(nsTo).Get(context.TODO(), prototype.GetName(), metav1.GetOptions{})
+		if err != nil {
+			return nil, fmt.Errorf("failed to get live copy: %w", err)
+		}
+		if live.GetUID() != existing.GetUID() || !copiedCSVOwnershipMatches(live, existing, nsFrom) {
+			return nil, fmt.Errorf("%w: namespace=%s name=%s cachedUID=%s liveUID=%s", errLiveCopyReplaced, nsTo, prototype.GetName(), existing.GetUID(), live.GetUID())
+		}
+		liveSpecHash, liveStatusHash, err := copyableCSVHash(live)
+		if err != nil {
+			return nil, err
+		}
+		if liveSpecHash == specHash && liveStatusHash == statusHash {
+			return copiedCSVMetadata(live), nil
+		}
+
+		prototype.Namespace = live.Namespace
+		prototype.ResourceVersion = live.ResourceVersion
+		prototype.UID = live.UID
+		existingSpecHash = liveSpecHash
+		existingStatusHash = liveStatusHash
+	}
+
 	var updated *v1alpha1.ClusterServiceVersion
 	if existingSpecHash != specHash {
 		if updated, err = a.client.OperatorsV1alpha1().ClusterServiceVersions(nsTo).Update(context.TODO(), prototype, metav1.UpdateOptions{}); err != nil {
@@ -875,17 +930,12 @@ func (a *Operator) copyToNamespace(prototype *v1alpha1.ClusterServiceVersion, ns
 
 	if existingStatusHash != statusHash {
 		updated.Status = prototype.Status
-		if _, err = a.client.OperatorsV1alpha1().ClusterServiceVersions(nsTo).UpdateStatus(context.TODO(), updated, metav1.UpdateOptions{}); err != nil {
+		if updated, err = a.client.OperatorsV1alpha1().ClusterServiceVersions(nsTo).UpdateStatus(context.TODO(), updated, metav1.UpdateOptions{}); err != nil {
 			return nil, fmt.Errorf("failed to update status: %w", err)
 		}
 	}
-	return &v1alpha1.ClusterServiceVersion{
-		ObjectMeta: metav1.ObjectMeta{
-			Name:      updated.Name,
-			Namespace: updated.Namespace,
-			UID:       updated.UID,
-		},
-	}, nil
+
+	return copiedCSVMetadata(updated), nil
 }
 
 func (a *Operator) pruneFromNamespace(operatorGroupName, namespace string) error {
