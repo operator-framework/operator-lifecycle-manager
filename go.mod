@@ -1,6 +1,6 @@
 module github.com/operator-framework/operator-lifecycle-manager
 
-go 1.26.5
+go 1.27.4
 
 require (
 	github.com/blang/semver/v4 v4.0.0
