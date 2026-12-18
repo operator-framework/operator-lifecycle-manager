@@ -197,10 +197,10 @@ func TestPatchDeployment(t *testing.T) {
 			ExpectedErrorMsg: "modified cannot be nil",
 		},
 		{
-			Name:     "no changes - empty patch, resourceVersion unchanged",
-			Existing: testDeployment("test-dep", "test-ns"),
-			Original: testDeployment("test-dep", "test-ns"),
-			Modified: testDeployment("test-dep", "test-ns"),
+			Name:            "no changes - empty patch, resourceVersion unchanged",
+			Existing:        testDeployment("test-dep", "test-ns"),
+			Original:        testDeployment("test-dep", "test-ns"),
+			Modified:        testDeployment("test-dep", "test-ns"),
 			ExpectedChanged: false,
 			ExpectedError:   false,
 			ExpectedActions: []clienttesting.Action{
@@ -298,9 +298,9 @@ func TestUpdateDeployment(t *testing.T) {
 		ExpectedChanged bool
 	}{
 		{
-			Name:     "no changes - resourceVersion unchanged",
-			Existing: testDeployment("test-dep", "test-ns"),
-			ToUpdate: testDeployment("test-dep", "test-ns"),
+			Name:            "no changes - resourceVersion unchanged",
+			Existing:        testDeployment("test-dep", "test-ns"),
+			ToUpdate:        testDeployment("test-dep", "test-ns"),
 			ExpectedChanged: false,
 		},
 		{
